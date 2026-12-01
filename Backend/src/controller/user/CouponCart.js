@@ -18,137 +18,109 @@ import {
   applyCoupanService,
   rollbackCoupanService,
 } from "../../services/vistaServices/promotionCoupan.js";
-import { parseStringPromise } from "xml2js";
-import { updateOrderService } from "../../services/vistaServices/AddSeatsExService.js";
+import {
+  updateOrderService,
+  parseOrderTickets,
+  buildUpdateOrderXml,
+  isVistaUpdateOrderEnabled,
+} from "../../services/vistaServices/AddSeatsExService.js";
 import Cinema from "../../models/Cinema.js";
 import { createLog } from "../../services/LogsServices.js";
 import { normalizePhoneNumber } from "../../utils/phoneNormalizer.js";
 
-const stripPrefix = (name) => {
-  const i = name.indexOf(":");
-  return i < 0 ? name : name.substring(i + 1);
-};
+const escapeRegex = (value) => String(value).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
-export const updateVistaOrderPrice = async ({
-  cinemaId,
-  transId,
-  newTicketTotal,
-  quantity,
-  addSeatData,
-  setSeatData,
-  tTypeCode,
-}) => {
-  if (!addSeatData) {
-    console.warn("No addSeatData provided, skipping Vista order update.");
-    return { success: false, reason: "No addSeatData provided" };
+/** Ticket total Vista currently holds for this order (gross until an UpdateOrder succeeds). */
+// Must match the ticket total VistaPaymentHelper.buildMultiPaymentDetails tenders at commit.
+const getVistaHeldTicketTotal = (addSeatData) =>
+  addSeatData?.vistaTicketsTotal !== undefined
+    ? Number(addSeatData.vistaTicketsTotal) || 0
+    : Number(addSeatData?.grossTicketsTotal || addSeatData?.curTicketsTotal) || 0;
+
+/**
+ * Makes Vista hold `targetTicketTotal` for the order's tickets via UpdateOrder, using the
+ * real ticket line Ids captured from AddSeatsEx. No-op when Vista already holds that total.
+ * On success, records what Vista now holds in addSeatData.vistaTicketsTotal; the commit
+ * tenders exactly that amount.
+ *
+ * @returns {Promise<{ success: boolean, unchanged?: boolean, reason?: string, vistaTicketsTotal?: number }>}
+ */
+export const syncVistaTicketPrice = async ({ cinemaCode, transId, addSeatData, targetTicketTotal }) => {
+  const grossTotal = Number(addSeatData?.grossTicketsTotal) || 0;
+  const heldPaise = Math.round(getVistaHeldTicketTotal(addSeatData) * 100);
+  const targetPaise = Math.max(0, Math.round(Number(targetTicketTotal) * 100));
+
+  if (heldPaise === targetPaise) {
+    return { success: true, unchanged: true, vistaTicketsTotal: heldPaise / 100 };
   }
 
+  let orderTickets = Array.isArray(addSeatData?.orderTickets) ? addSeatData.orderTickets : [];
+  if (orderTickets.length === 0) {
+    orderTickets = await parseOrderTickets(addSeatData?.strOrderData);
+  }
+  if (orderTickets.length === 0) {
+    return { success: false, reason: "Order has no AddSeatsEx ticket lines (seats were added without AddSeatsEx)" };
+  }
+
+  let xml;
+  let appliedTotalPaise;
   try {
-    let tickets = [];
-    const strOrderData = addSeatData.strOrderData || addSeatData.orderData || addSeatData.tickets;
-    if (strOrderData) {
-      if (typeof strOrderData === "object") {
-        if (Array.isArray(strOrderData)) {
-          tickets = strOrderData;
-        } else {
-          const root = strOrderData.OrderData || strOrderData;
-          if (root && root.Tickets && root.Tickets[0]) {
-            const ticketsObj = root.Tickets[0];
-            if (ticketsObj && ticketsObj.Ticket) {
-              tickets = Array.isArray(ticketsObj.Ticket) ? ticketsObj.Ticket : [ticketsObj.Ticket];
-            }
-          } else if (root && root.tickets) {
-            tickets = Array.isArray(root.tickets) ? root.tickets : [root.tickets];
-          }
-        }
-      } else if (typeof strOrderData === "string") {
-        try {
-          const orderDataParsed = await parseStringPromise(strOrderData, {
-            tagNameProcessors: [stripPrefix],
-          });
-
-          const rootKey = Object.keys(orderDataParsed)[0];
-          const root = orderDataParsed[rootKey];
-          if (root && root.Tickets && root.Tickets[0]) {
-            const ticketsObj = root.Tickets[0];
-            if (ticketsObj && ticketsObj.Ticket) {
-              tickets = Array.isArray(ticketsObj.Ticket) ? ticketsObj.Ticket : [ticketsObj.Ticket];
-            }
-          }
-        } catch (parseErr) {
-          console.warn("Failed to parse strOrderData XML, falling back to manual generation.", parseErr);
-        }
-      }
-    }
-
-    // Determine quantity of tickets
-    let qtyVal = Number(quantity);
-    if (!qtyVal && addSeatData.strSeatInfo) {
-      const seatInfo = addSeatData.strSeatInfo || "";
-      const parts = seatInfo.split("-");
-      const seatPart = parts[parts.length - 1].trim();
-      if (seatPart) {
-        qtyVal = seatPart.split(",").map(s => s.trim()).filter(Boolean).length;
-      }
-    }
-    if (!qtyVal && setSeatData && setSeatData.strSeatInfo) {
-      const seatInfo = setSeatData.strSeatInfo || "";
-      const parts = seatInfo.split("-");
-      const seatPart = parts[parts.length - 1].trim();
-      if (seatPart) {
-        qtyVal = seatPart.split(",").map(s => s.trim()).filter(Boolean).length;
-      }
-    }
-    if (!qtyVal) {
-      qtyVal = tickets.length || 1;
-    }
-
-    // Calculate discounted price per ticket in standard currency units (Rupees)
-    const discountedPricePerTicket = Number(newTicketTotal) / qtyVal;
-    // Vista expects PriceEach in cents (Rupees * 100)
-    const priceEach = Math.round(discountedPricePerTicket * 100);
-
-    let updateTicketsXml = "";
-    if (tickets.length > 0) {
-      let idx = 1;
-      for (const ticket of tickets) {
-        let ticketId = ticket.Id;
-        if (Array.isArray(ticketId)) {
-          ticketId = ticketId[0];
-        }
-        const effectiveId = ticketId || idx;
-        const typeCode = ticket.TicketTypeCode || tTypeCode || addSeatData.tTypeCode || "0001";
-        updateTicketsXml += `<Ticket><Id>${effectiveId}</Id><TicketTypeCode>${typeCode}</TicketTypeCode><PriceEach>${priceEach}</PriceEach></Ticket>`;
-        idx++;
-      }
-    } else {
-      // Use 1-based order ticket index (1, 2, ...) and ticket type code
-      const typeCode =
-        tTypeCode ||
-        addSeatData.tTypeCode ||
-        addSeatData.strType ||
-        "0001";
-
-      for (let i = 1; i <= qtyVal; i++) {
-        updateTicketsXml += `<Ticket><Id>${i}</Id><TicketTypeCode>${typeCode}</TicketTypeCode><PriceEach>${priceEach}</PriceEach></Ticket>`;
-      }
-    }
-
-    const strOrderXml = `<OrderData><Tickets>${updateTicketsXml}</Tickets></OrderData>`;
-    console.log(`Updating Vista order for transId ${transId} with XML: ${strOrderXml}`);
-
-    const updateResult = await updateOrderService({
-      cinemaId,
-      strTransId: transId,
-      strOrderXml,
-    });
-
-    console.log(`Vista updateOrder for transId ${transId} result:`, updateResult);
-    return updateResult;
+    ({ xml, appliedTotalPaise } = buildUpdateOrderXml(orderTickets, targetPaise));
   } catch (err) {
-    console.warn(`Vista updateOrder unavailable for transId ${transId}:`, err.message);
     return { success: false, reason: err.message };
   }
+
+  let result;
+  try {
+    result = await updateOrderService({ cinemaId: cinemaCode, strTransId: transId, strOrderXml: xml });
+  } catch (err) {
+    result = { success: false, strException: err.message };
+  }
+
+  const vistaTicketsTotal = appliedTotalPaise / 100;
+  createLog({
+    transaction_id: transId,
+    type: "Booking",
+    step: {
+      logType: "updateVistaOrderPrice",
+      success: result.success === true,
+      fromTicketTotal: heldPaise / 100,
+      toTicketTotal: vistaTicketsTotal,
+      orderXml: xml,
+      intException: result.intException,
+      message: result.success
+        ? `Vista ticket total updated from ₹${heldPaise / 100} to ₹${vistaTicketsTotal}`
+        : `Vista UpdateOrder failed: ${result.strException || "unknown error"}`,
+      timestamp: new Date().toISOString(),
+    },
+  });
+
+  if (!result.success) {
+    return { success: false, reason: result.strException || "UpdateOrder failed" };
+  }
+
+  await Transaction.updateOne(
+    { initTransId: transId },
+    {
+      $set: {
+        "addSeatData.vistaTicketsTotal": String(vistaTicketsTotal),
+        vistaOrderUpdated: Math.round(grossTotal * 100) !== appliedTotalPaise,
+      },
+    }
+  );
+  return { success: true, vistaTicketsTotal };
+};
+
+/** Resolves the Vista cinema code (e.g. CN04) for a transaction. */
+const resolveCinemaDoc = async (tx, ...fallbackIds) => {
+  if (tx?.cinemaId && typeof tx.cinemaId === "object" && tx.cinemaId.cinemaId) return tx.cinemaId;
+  for (const id of [tx?.cinemaId, ...fallbackIds]) {
+    if (id && mongoose.Types.ObjectId.isValid(String(id))) {
+      const doc = await Cinema.findById(id);
+      if (doc) return doc;
+    }
+  }
+  return null;
 };
 
 // Get Coupons by Location
@@ -317,8 +289,9 @@ export const couponCart = async (req, res) => {
       // Check MongoDB for coupon rules or fallback
       try {
         const currentDate = new Date();
+        const exactTitleRegex = new RegExp(`^${escapeRegex(couponCode.trim())}$`, "i");
         matchedCouponDoc = await Coupon.findOne({
-          couponTitle: { $regex: new RegExp(`^${couponCode.trim()}$`, "i") },
+          couponTitle: { $regex: exactTitleRegex },
           deletedStatus: 0,
           isActive: true,
           couponStartDate: { $lte: currentDate },
@@ -327,13 +300,16 @@ export const couponCart = async (req, res) => {
 
         if (!matchedCouponDoc) {
           matchedCouponDoc = await Coupon.findOne({
-            couponTitle: { $regex: new RegExp(`^${couponCode.trim()}$`, "i") },
+            couponTitle: { $regex: exactTitleRegex },
             deletedStatus: 0,
             isActive: true,
           });
         }
 
-        if (!matchedCouponDoc) {
+        // Prefix match (e.g. a "TST4321" rule for Vista unique codes like "TST4321UN68GWQ")
+        // only once Vista's promo service has validated the full code. Never on its own,
+        // otherwise any made-up code starting with a coupon title would get the discount.
+        if (!matchedCouponDoc && isCouponSuccessfullyApplied) {
           const allCoupons = await Coupon.find({ deletedStatus: 0, isActive: true });
           matchedCouponDoc = allCoupons.find((c) =>
             couponCode.toUpperCase().startsWith(c.couponTitle.toUpperCase())
@@ -386,10 +362,7 @@ export const couponCart = async (req, res) => {
         parseFloat(matchedCouponDoc.discount) === 100 &&
         (matchedCouponDoc.discountType === "%" || matchedCouponDoc.discountType === "percentage");
 
-      const isKnown100PercentCoupon =
-        is100PercentDoc ||
-        /^CPTEST/i.test(couponCode) ||
-        /100/i.test(couponCode) && (/^CP/i.test(couponCode) || /^TEST/i.test(couponCode));
+      const isKnown100PercentCoupon = is100PercentDoc;
 
       // 2. If not successfully applied via Vista, check MongoDB Coupon collection
       if (!isCouponSuccessfullyApplied) {
@@ -454,6 +427,51 @@ export const couponCart = async (req, res) => {
           ];
         } else {
           cart.ticketCart.coupons = [couponCode];
+        }
+      }
+    }
+
+    // Push the ticket price the customer actually pays to Vista (UpdateOrder), so Vista
+    // records the real price and tax. Only for cinemas whose seats were added via AddSeatsEx.
+    let couponRejectedReason = "";
+    if (existingTx?.addSeatData && !existingTx.addSeatData.vistaTransCancelled) {
+      const cinemaDoc = await resolveCinemaDoc(existingTx, cinemaObjectId, couponDetails?.cinema_id);
+      if (cinemaDoc && existingTx.cinemaId == null) {
+        await Transaction.updateOne({ initTransId: transId }, { $set: { cinemaId: cinemaDoc._id } }).catch(() => {});
+      }
+
+      if (cinemaDoc?.cinemaId && isVistaUpdateOrderEnabled(cinemaDoc.cinemaId)) {
+        const sync = await syncVistaTicketPrice({
+          cinemaCode: cinemaDoc.cinemaId,
+          transId,
+          addSeatData: existingTx.addSeatData,
+          targetTicketTotal: cart.ticketCart.total,
+        });
+
+        if (!sync.success && isCouponSuccessfullyApplied && totalDiscount > 0) {
+          // Vista would not take the discounted price: drop the coupon before payment so
+          // the customer never pays a price Vista doesn't know about.
+          couponRejectedReason = "Coupon could not be applied for this show. Please try again or remove it.";
+          if (coupanResponse?.lngTrans?.[0] && cinemaDoc?._id) {
+            rollbackCoupanService({
+              lngSessionId: coupanResponse.lngTrans[0],
+              coupanCode: couponCode,
+              cinemaId: cinemaDoc._id,
+            }).catch((err) => console.warn(`[CouponCart] Promo rollback failed for ${transId}:`, err.message));
+          }
+          isCouponSuccessfullyApplied = false;
+          totalDiscount = 0;
+          matchedCouponDoc = null;
+          recalculateCartPrices(cart, 0);
+          cart.ticketCart.coupons = [];
+
+          // Vista may still hold an earlier coupon price; bring it back in line with the cart.
+          await syncVistaTicketPrice({
+            cinemaCode: cinemaDoc.cinemaId,
+            transId,
+            addSeatData: existingTx.addSeatData,
+            targetTicketTotal: cart.ticketCart.total,
+          });
         }
       }
     }
@@ -554,129 +572,11 @@ export const couponCart = async (req, res) => {
       `[CouponCart] Final booking calculation saved for transId ${transId}: finalAmount ₹${cart.finalAmount}, totalDiscount ₹${cart.totalDiscount}`
     );
 
-    const findTx = await Transaction.findOne({ initTransId: transId }).populate("cinemaId");
-    if (findTx && findTx.addSeatData) {
-      try {
-        let cinemaDoc = findTx.cinemaId;
-        if (!cinemaDoc || !cinemaDoc.cinemaId) {
-          const cId = findTx.cinemaId || cinemaObjectId || couponDetails?.cinema_id;
-          if (cId) {
-            cinemaDoc = await Cinema.findById(cId);
-          }
-        }
-
-        if (cinemaDoc && !findTx.cinemaId) {
-          await Transaction.findOneAndUpdate(
-            { initTransId: transId },
-            { $set: { cinemaId: cinemaDoc._id } }
-          );
-        }
-
-        if (cinemaDoc?.cinemaId) {
-          const hasDiscount = (Number(cart.ticketCart?.discountAmount) || 0) > 0 || (Number(cart.totalDiscount) || 0) > 0;
-
-          if (hasDiscount && !findTx.vistaOrderUpdated) {
-            let updateSuccess = false;
-            let failureReason = "";
-            try {
-              const updateResult = await updateVistaOrderPrice({
-                cinemaId: cinemaDoc.cinemaId,
-                transId,
-                newTicketTotal: cart.ticketCart.total,
-                quantity,
-                addSeatData: findTx.addSeatData,
-                setSeatData: findTx.setSeatData,
-                tTypeCode:
-                  payload?.tTypeCode ||
-                  findTx.tTypeCode ||
-                  findTx.addSeatData?.tTypeCode ||
-                  findTx.addSeatData?.strType ||
-                  "0001",
-              });
-
-              updateSuccess = updateResult?.success === true;
-              if (!updateSuccess) {
-                failureReason =
-                  updateResult?.strException ||
-                  updateResult?.reason ||
-                  "Direct Vista order update not permitted by cinema service";
-              }
-            } catch (updateErr) {
-              failureReason = updateErr.message;
-              console.warn(`Vista updateOrder failed for transId ${transId}:`, updateErr.message);
-            }
-
-            await Transaction.updateOne(
-              { initTransId: transId },
-              { $set: { vistaOrderUpdated: updateSuccess } }
-            ).catch((err) => console.warn(`Error setting vistaOrderUpdated for ${transId}:`, err.message));
-
-            const discountPaytype = (process.env.VISTA_DISCOUNT_PAYTYPE || "DISC").trim();
-            const enableDiscountTender =
-              String(process.env.ENABLE_VISTA_DISCOUNT_TENDER || "").toLowerCase().trim() === "true" ||
-              process.env.ENABLE_VISTA_DISCOUNT_TENDER === "1";
-            const settlementMode = updateSuccess
-              ? "DIRECT_ORDER_UPDATE"
-              : enableDiscountTender && discountPaytype
-              ? "COMMIT_MULTICARRIER_TENDER"
-              : "COMMIT_CW_TENDER";
-            const tenderLabel = enableDiscountTender && discountPaytype ? discountPaytype : "CW";
-
-            createLog({
-              transaction_id: transId,
-              type: "Booking",
-              step: {
-                logType: "updateVistaOrderPrice",
-                success: true,
-                directVistaUpdateApplied: updateSuccess,
-                settlementMode,
-                newTicketTotal: cart.ticketCart.total,
-                discountAmount: cart.ticketCart.discountAmount,
-                cgst: cart.ticketCart.cgst,
-                sgst: cart.ticketCart.sgst,
-                message: updateSuccess
-                  ? `Vista order updated to ₹${cart.ticketCart.total} (CGST: ₹${cart.ticketCart.cgst}, SGST: ₹${cart.ticketCart.sgst})`
-                  : `Discount of ₹${cart.ticketCart.discountAmount} registered; direct cinema update bypassed (${failureReason}), settled via ${tenderLabel} during Vista commit`,
-                timestamp: new Date().toISOString(),
-              },
-            });
-
-            // Always sync local transaction's addSeatData with discounted total
-            const curBookingFee = Number(findTx.addSeatData.curBookingFee) || 0;
-            const updatedVistaTotal = (Number(cart.ticketCart?.total) || 0) + curBookingFee;
-            const grossTicketsTotal = String(
-              findTx.addSeatData.grossTicketsTotal ||
-              findTx.commitBookingData?.grossTicketsTotal ||
-              vistaGross ||
-              cart.ticketCart.ticketTotal ||
-              0
-            );
-
-            await Transaction.findOneAndUpdate(
-              { initTransId: transId },
-              {
-                $set: {
-                  "addSeatData.grossTicketsTotal": grossTicketsTotal,
-                  "addSeatData.curTicketsTotal": String(cart.ticketCart.total),
-                  "addSeatData.discountAmount": cart.ticketCart.discountAmount || 0,
-                  "addSeatData.curTicketsTax1": String(cart.ticketCart.cgst),
-                  "addSeatData.curTicketsTax2": String(cart.ticketCart.sgst),
-                  "addSeatData.curTotal": String(updatedVistaTotal),
-                }
-              }
-            );
-            console.log(`Local transaction ${transId} addSeatData synchronized with discounted total: ${cart.ticketCart.total}`);
-          }
-        } else {
-          console.warn(`Could not resolve cinemaId for transId ${transId}, skipping Vista order update.`);
-        }
-      } catch (err) {
-        console.error("Failed to update Vista order price or sync addSeatData inside couponCart:", err);
-      }
-    }
-
     const successMsg = coupanResponse?.strMessage?.[0] || "Coupon applied successfully";
-    const failMsg = coupanResponse?.strException?.[0] || (couponCode ? "Invalid or expired coupon" : "Cart updated");
+    const failMsg =
+      couponRejectedReason ||
+      coupanResponse?.strException?.[0] ||
+      (couponCode ? "Invalid or expired coupon" : "Cart updated");
 
     return res.status(200).json({
       status: StatusCodes.OK,
@@ -701,6 +601,32 @@ export const removeCouponFromCart = async (req, res) => {
         message: ResponseMessage.NO_TRANSACTIONS_FOUND,
         data: [],
       });
+    }
+
+    // Put the full ticket price back in Vista if a coupon price was pushed there.
+    if (findRecord.addSeatData && !findRecord.addSeatData.vistaTransCancelled) {
+      const cinemaDoc = await resolveCinemaDoc(findRecord, findRecord.cinemaId);
+      if (cinemaDoc?.cinemaId && isVistaUpdateOrderEnabled(cinemaDoc.cinemaId)) {
+        const sync = await syncVistaTicketPrice({
+          cinemaCode: cinemaDoc.cinemaId,
+          transId,
+          addSeatData: findRecord.addSeatData,
+          targetTicketTotal:
+            Number(findRecord.addSeatData.grossTicketsTotal) ||
+            Number(findRecord.commitBookingData?.grossTicketsTotal) ||
+            Number(findRecord.addSeatData.curTicketsTotal) ||
+            0,
+        });
+        if (!sync.success) {
+          // Vista still holds the coupon price, so keep the coupon: removing it here would
+          // charge the customer the full price for an order Vista has at the discounted one.
+          return res.status(409).json({
+            status: StatusCodes.CONFLICT,
+            message: "Could not remove the coupon right now. Please try again.",
+            data: [],
+          });
+        }
+      }
     }
 
     const activeCouponCode = findRecord.coupan?.coupanCode || couponCode;

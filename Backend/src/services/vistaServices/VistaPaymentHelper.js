@@ -27,24 +27,21 @@ export const buildMultiPaymentDetails = ({
       : (addSeatData?.curBookingFee || 0)
   );
 
-  let reservationTotal;
-  if (vistaOrderUpdated) {
-    reservationTotal = Number(
-      foodAndBvgResponse?.curTotal ?? addSeatData?.curTotal ?? 0
-    );
-  } else {
-    // When direct order update was not performed in Vista, Vista POS holds the original gross ticket price!
-    const grossTicket = Number(
-      addSeatData?.grossTicketsTotal ||
-      (foodAndBvgResponse?.curTicketsTotal !== undefined && foodAndBvgResponse?.curTicketsTotal !== null
-        ? foodAndBvgResponse.curTicketsTotal
-        : (addSeatData?.curTicketsTotal || addSeatData?.curTotal || 0))
-    );
-    reservationTotal = grossTicket + vistaFood + curBookingFee;
-  }
+  // Ticket total Vista holds: the UpdateOrder price if one was applied, else the gross price.
+  // Never derived from our cart or from an F&B response's curTotal, which can be stale.
+  const heldTicket =
+    addSeatData?.vistaTicketsTotal !== undefined
+      ? Number(addSeatData.vistaTicketsTotal) || 0
+      : Number(
+          addSeatData?.grossTicketsTotal ||
+            (foodAndBvgResponse?.curTicketsTotal !== undefined && foodAndBvgResponse?.curTicketsTotal !== null
+              ? foodAndBvgResponse.curTicketsTotal
+              : (addSeatData?.curTicketsTotal || addSeatData?.curTotal || 0))
+        );
+  let reservationTotal = heldTicket + vistaFood + curBookingFee;
 
-  // Safety Fallback: A ticket reservation held in Vista can never be 0 paise.
-  if (reservationTotal <= 0) {
+  // Safety Fallback: without a price pushed via UpdateOrder, a reservation is never 0 paise.
+  if (reservationTotal <= 0 && addSeatData?.vistaTicketsTotal === undefined) {
     const fallbackGross = Number(
       addSeatData?.grossTicketsTotal ||
       finalBooking?.ticketCart?.ticketTotal ||
@@ -81,7 +78,9 @@ export const buildMultiPaymentDetails = ({
   }
 
   const tenders = [];
-  const useDiscountSplit = !forceStandardTender && enableDiscountTender && discountPaise > 0 && !vistaOrderUpdated;
+  // Only split when Vista still holds the gross price; after UpdateOrder it already holds the net.
+  const vistaHoldsGross = !vistaOrderUpdated && addSeatData?.vistaTicketsTotal === undefined;
+  const useDiscountSplit = !forceStandardTender && enableDiscountTender && discountPaise > 0 && vistaHoldsGross;
 
   // When discount tenders are active and discount was applied, split ticket between CW and discountPaytype
   // If Vista order was already updated directly, Vista POS already holds the net discounted price
@@ -164,7 +163,8 @@ export const isAlreadyCommittedResponse = (response, commitError) => {
 };
 
 /**
- * Executes Vista CommitBookingEx and, if a split discount tender fails, retries once with standard CW tender.
+ * Executes Vista CommitBookingEx once, tendering exactly what Vista holds for the order.
+ * (Name kept for existing callers; there is no tender fallback any more.)
  */
 export const executeVistaCommitWithDiscountFallback = async ({
   callCommit,
@@ -183,13 +183,16 @@ export const executeVistaCommitWithDiscountFallback = async ({
     headers: {},
   });
 
-  let { multipayment, usedDiscountSplit } = buildMultiPaymentDetails({
+  const { multipayment, usedDiscountSplit } = buildMultiPaymentDetails({
     finalBooking,
     addSeatData,
     foodAndBvgResponse,
     vistaOrderUpdated,
   });
 
+  // One commit only. Per the Bigtree Remote API doc, after a failed CommitBookEx the
+  // transaction must be re-initiated, so re-committing it (e.g. with a different tender)
+  // cannot succeed and only delays the customer's refund.
   let response = null;
   let commitError = null;
   try {
@@ -198,28 +201,8 @@ export const executeVistaCommitWithDiscountFallback = async ({
     commitError = err;
   }
 
-  let isAlreadyCommitted = isAlreadyCommittedResponse(response, commitError);
-  if (response?.data?.Status != 1 && !isAlreadyCommitted && usedDiscountSplit) {
-    console.warn(
-      `[VistaPaymentHelper] CommitBookingEx failed with discount tender split (${multipayment}); retrying with standard CW tender.`
-    );
-    const fallback = buildMultiPaymentDetails({
-      finalBooking,
-      addSeatData,
-      foodAndBvgResponse,
-      vistaOrderUpdated,
-      forceStandardTender: true,
-    });
-    multipayment = fallback.multipayment;
-    response = null;
-    commitError = null;
-    try {
-      response = await callCommit(buildConfig(multipayment), retries, delayMs);
-    } catch (err) {
-      commitError = err;
-    }
-    isAlreadyCommitted = isAlreadyCommittedResponse(response, commitError);
-  }
+  const isAlreadyCommitted = isAlreadyCommittedResponse(response, commitError);
+  console.log(`[VistaPaymentHelper] CommitBookingEx tender ${multipayment} ->`, response?.data?.Status ?? commitError?.message);
 
   return { response, commitError, multipayment, usedDiscountSplit, isAlreadyCommitted };
 };

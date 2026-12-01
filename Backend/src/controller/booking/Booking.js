@@ -21,7 +21,31 @@ import { rollbackCoupanService } from "../../services/vistaServices/promotionCou
 import BookingSession from "../../models/BookingSession.js";
 import Price from "../../models/Price.js";
 import { createLog } from "../../services/LogsServices.js";
-import { addSeatsExService, updateOrderService, continueTransService } from "../../services/vistaServices/AddSeatsExService.js";
+import {
+  addSeatsExService,
+  updateOrderService,
+  continueTransService,
+  addSeatsExViaCinema,
+  isVistaUpdateOrderEnabled,
+} from "../../services/vistaServices/AddSeatsExService.js";
+
+// Releases a Vista temp transaction whose state is unknown (e.g. AddSeatsEx ran but its
+// response was unusable), so the next add-seats call starts on a fresh transaction.
+const cancelVistaTransQuietly = async (cinemaId, strTransId) => {
+  try {
+    await axios.request({
+      method: "get",
+      url: `${process.env.VISTA_URL}/api.asmx/CancelTrans?strCinemaId=${cinemaId}&strTransId=${strTransId}`,
+      timeout: 10000,
+    });
+  } catch (err) {
+    console.warn(`[cancelVistaTransQuietly] CancelTrans failed for ${strTransId}:`, err.message);
+  }
+  await Transaction.updateOne(
+    { initTransId: strTransId },
+    { $set: { addSeatData: { vistaTransCancelled: true } } }
+  ).catch(() => {});
+};
 
 //#region initBooking
 export const initBooking = async (req, res) => {
@@ -206,8 +230,8 @@ const handleBookingReinitiation = async (cinemaId, strTransId, deviceType) => {
   // If there's existing transaction with both addSeatData and setSeatData, re-initiate booking
   if (
     existingTransaction &&
-    existingTransaction.addSeatData != null &&
-    existingTransaction.setSeatData != null
+    ((existingTransaction.addSeatData != null && existingTransaction.setSeatData != null) ||
+      existingTransaction.addSeatData?.vistaTransCancelled === true)
   ) {
     createLog({
       transaction_id: strTransId,
@@ -344,7 +368,62 @@ export const addSeats = async (req, res) => {
         timeout: 15000,
       };
 
-      const response = await axios.request(config);
+      // Cinemas enabled for UpdateOrder add seats via AddSeatsEx, which returns the
+      // strOrderData (real ticket line Ids) needed later to push coupon prices to Vista.
+      let exResult = null;
+      if (isVistaUpdateOrderEnabled(cinemaId)) {
+        try {
+          exResult = await addSeatsExViaCinema({
+            cinemaId,
+            strTransId,
+            lngSessionId: strSessId,
+            ticketTypeCode: strType,
+            quantity: intQty,
+          });
+        } catch (exErr) {
+          // A transport error may have hit after Vista ran the command: treat seats as held.
+          exResult = { success: false, seatsMayBeHeld: true, strException: exErr.message };
+        }
+
+        createLog({
+          transaction_id: strTransId,
+          session_id: strSessId,
+          type: "Booking",
+          step: {
+            logType: "addSeatsEx",
+            success: exResult.success === true,
+            message: exResult.success
+              ? `AddSeatsEx successful (${exResult.orderTickets.length} ticket line(s))`
+              : `AddSeatsEx failed: ${exResult.strException || "unknown error"}`,
+            seatsMayBeHeld: exResult.seatsMayBeHeld,
+            rawData: exResult.rawData,
+            timestamp: new Date().toISOString(),
+          },
+        });
+
+        if (!exResult.success && exResult.seatsMayBeHeld) {
+          await cancelVistaTransQuietly(cinemaId, strTransId);
+          return res.status(400).json({
+            status: StatusCodes.BAD_REQUEST,
+            message: "Could not reserve seats. Please try again.",
+            data: null,
+          });
+        }
+        // Otherwise nothing was held in Vista: fall through to the standard AddSeats call.
+      }
+
+      const response = exResult?.success
+        ? {
+            data: {
+              Status: 1,
+              data: {
+                ...exResult.properties,
+                orderTickets: exResult.orderTickets,
+                orderDataSource: "AddSeatsEx",
+              },
+            },
+          }
+        : await axios.request(config);
 
       if (response.data.Status == 1) {
         const properties = response.data.data || {};
@@ -355,6 +434,9 @@ export const addSeats = async (req, res) => {
 
         // If Vista failed to create a booking session/ID, then reject
         if (hasNoBookId) {
+          if (exResult?.success) {
+            await cancelVistaTransQuietly(cinemaId, strTransId);
+          }
           const errMsg =
             properties.strException ||
             "Could not initialize seat reservation. Please try again.";

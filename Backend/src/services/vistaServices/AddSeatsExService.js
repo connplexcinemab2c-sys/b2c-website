@@ -1,5 +1,5 @@
 import axios from "axios";
-import { parseStringPromise } from "xml2js";
+import { parseStringPromise, Builder } from "xml2js";
 import Cinema from "../../models/Cinema.js";
 
 // Helper to strip namespace prefix from XML tags
@@ -215,61 +215,46 @@ export const getCinemaLicenseString = (cinema, cinemaId) => {
   return String(code).startsWith("WWW--") ? String(code) : `WWW--${code}`;
 };
 
-/**
- * Service to execute SOAP UpdateOrder call on a cinema's Vista web service.
- * Signature: udsUpdateOrder(String strTransId, String strOrderData, String strLicense)
- *
- * @param {Object} params
- * @param {string} params.cinemaId - The cinema ID (e.g. CN43)
- * @param {string} params.strTransId - Temporary transaction ID
- * @param {string} params.strOrderXml - Ticket order details to update
- */
-export const updateOrderService = async ({ cinemaId, strTransId, strOrderXml }) => {
-  const cinema = await Cinema.findOne({ cinemaId });
-  if (!cinema) {
-    throw new Error(`Cinema with ID ${cinemaId} not found`);
-  }
+const escapeXmlText = (value) =>
+  String(value ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
 
+/**
+ * Executes one objExecute command on a cinema's Vista web service.
+ * Tries the relay first (cinema servers whitelist the relay IP) and goes direct only
+ * when the relay itself is unreachable. A Vista-level failure is returned, never retried.
+ *
+ * @param {Object} cinema - Cinema document
+ * @param {string} cmdName - objExecute command, e.g. "UpdateOrder"
+ * @param {string[]} params - strParam1..strParamN values (XML values are sent as CDATA)
+ */
+export const executeCinemaCommand = async (cinema, cmdName, params = []) => {
   const targetUrl = cinema.cinemaWebServiceUrl || cinema.cinemaWebServiceUrl2;
   if (!targetUrl) {
-    throw new Error(`Cinema web service URL not configured for ${cinemaId}`);
+    throw new Error(`Cinema web service URL not configured for ${cinema.cinemaId}`);
   }
-
   const relayUrl = process.env.VISTA_RELAY_URL || "http://14.194.50.141/relay.ashx";
-  const licenseString = getCinemaLicenseString(cinema, cinemaId);
-  const branchCode = cinema.cinemaBranchCode || "";
 
-  const executeSoap = async (cmdName, p1, p2, p3, p4 = "", useRelay = true) => {
-    const postUrl = useRelay && relayUrl
-      ? `${relayUrl}?target=${encodeURIComponent(targetUrl)}`
-      : targetUrl;
+  const paramXml = Array.from({ length: 15 }, (_, i) => {
+    const raw = params[i] === undefined || params[i] === null ? "" : String(params[i]);
+    const value = raw.trim().startsWith("<") ? `<![CDATA[${raw}]]>` : escapeXmlText(raw);
+    return `      <strParam${i + 1}>${value}</strParam${i + 1}>`;
+  }).join("\n");
 
-    const soapEnvelope = `<?xml version="1.0" encoding="utf-8"?>
+  const soapEnvelope = `<?xml version="1.0" encoding="utf-8"?>
 <soap:Envelope xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/">
   <soap:Body>
     <objExecute xmlns="http://www.bigtree.co.in">
       <strCommand>${cmdName}</strCommand>
-      <strParam1>${p1}</strParam1>
-      <strParam2><![CDATA[${p2}]]></strParam2>
-      <strParam3>${p3}</strParam3>
-      <strParam4>${p4}</strParam4>
-      <strParam5></strParam5>
-      <strParam6></strParam6>
-      <strParam7></strParam7>
-      <strParam8></strParam8>
-      <strParam9></strParam9>
-      <strParam10></strParam10>
-      <strParam11></strParam11>
-      <strParam12></strParam12>
-      <strParam13></strParam13>
-      <strParam14></strParam14>
-      <strParam15></strParam15>
+${paramXml}
     </objExecute>
   </soap:Body>
 </soap:Envelope>`;
 
-    console.log(`Sending ${cmdName} SOAP request via ${useRelay ? "relay" : "direct"}: ${postUrl} for transId: ${strTransId}`);
-    const response = await axios.post(postUrl, soapEnvelope, {
+  const post = (url) =>
+    axios.post(url, soapEnvelope, {
       headers: {
         "Content-Type": "text/xml; charset=utf-8",
         SOAPAction: "http://www.bigtree.co.in/objExecute",
@@ -277,83 +262,221 @@ export const updateOrderService = async ({ cinemaId, strTransId, strOrderXml }) 
       timeout: 30000,
     });
 
-    const parsed = await parseStringPromise(response.data, {
-      tagNameProcessors: [stripPrefix],
-    });
-
-    const body = parsed.Envelope.Body[0];
-    const objExecuteResponse = body.objExecuteResponse[0];
-    const objExecuteResult = objExecuteResponse.objExecuteResult[0];
-
-    const blnSuccess = objExecuteResult.blnSuccess[0] === "true";
-    const intException = parseInt(objExecuteResult.intException[0] || "0", 10);
-    const strException = objExecuteResult.strException[0] || "";
-
-    const properties = {};
-    const strData = objExecuteResult.strData ? objExecuteResult.strData[0] : null;
-    if (strData) {
-      try {
-        const dataParsed = await parseStringPromise(strData, {
-          tagNameProcessors: [stripPrefix],
-        });
-        const rootKey = Object.keys(dataParsed)[0];
-        const root = dataParsed[rootKey];
-        for (const key in root) {
-          const val = root[key];
-          if (Array.isArray(val)) {
-            properties[key] = typeof val[0] === "string" ? val[0] : val[0];
-          } else {
-            properties[key] = val;
-          }
-        }
-      } catch (parseErr) {
-        console.error("Error parsing updateOrder strData XML response:", parseErr);
-      }
+  let response;
+  if (relayUrl) {
+    try {
+      response = await post(`${relayUrl}?target=${encodeURIComponent(targetUrl)}`);
+    } catch (relayErr) {
+      // Only a transport failure reaches here; the command never ran, so going direct is safe.
+      if (relayErr.response) throw relayErr;
+      console.warn(`[Vista ${cmdName}] Relay unreachable (${relayErr.message}), trying direct...`);
+      response = await post(targetUrl);
     }
+  } else {
+    response = await post(targetUrl);
+  }
 
-    return { success: blnSuccess, intException, strException, properties };
+  const parsed = await parseStringPromise(response.data, { tagNameProcessors: [stripPrefix] });
+  const result = parsed.Envelope.Body[0].objExecuteResponse[0].objExecuteResult[0];
+
+  const strData = result.strData ? result.strData[0] : "";
+  return {
+    success: result.blnSuccess?.[0] === "true",
+    intException: parseInt(result.intException?.[0] || "0", 10),
+    strException: result.strException?.[0] || "",
+    strData: typeof strData === "string" ? strData : "",
   };
+};
 
-  // Try UpdateOrder via relay
-  let res;
+/**
+ * Extracts the order lines Vista needs for UpdateOrder from strOrderData XML.
+ * @returns {Promise<Array<{ id: string, quantity: number, code: string }>>}
+ */
+export const parseOrderTickets = async (strOrderData) => {
+  if (!strOrderData || typeof strOrderData !== "string") return [];
   try {
-    res = await executeSoap("UpdateOrder", strTransId, strOrderXml, licenseString, "", true);
-  } catch (relayErr) {
-    console.warn(`[updateOrderService] Relay attempt failed (${relayErr.message}), trying direct...`);
-    res = await executeSoap("UpdateOrder", strTransId, strOrderXml, licenseString, "", false);
+    const parsed = await parseStringPromise(strOrderData, { tagNameProcessors: [stripPrefix] });
+    const root = parsed.OrderData || parsed[Object.keys(parsed)[0]];
+    const ticketList = root?.Tickets?.[0]?.Ticket || [];
+    return ticketList
+      .map((t) => ({
+        id: String(t.Id?.[0] ?? "").trim(),
+        quantity: Number(t.Quantity?.[0]) || 1,
+        code: String(t.Code?.[0] ?? "").trim(),
+      }))
+      .filter((t) => t.id);
+  } catch (err) {
+    console.warn("[parseOrderTickets] Could not parse strOrderData:", err.message);
+    return [];
+  }
+};
+
+/**
+ * Builds the UpdateOrder XML (only Id + PriceEach, as per the Bigtree Remote API doc),
+ * spreading ticketsTotalPaise across every seat so the lines sum exactly to the total.
+ *
+ * @returns {{ xml: string, appliedTotalPaise: number }}
+ */
+export const buildUpdateOrderXml = (orderTickets, ticketsTotalPaise) => {
+  const seatCount = orderTickets.reduce((sum, t) => sum + t.quantity, 0);
+  if (!seatCount) throw new Error("No ticket lines available for UpdateOrder");
+
+  const basePaise = Math.floor(ticketsTotalPaise / seatCount);
+  let remainder = ticketsTotalPaise - basePaise * seatCount;
+  let appliedTotalPaise = 0;
+
+  const lines = orderTickets.map((t) => {
+    // PriceEach applies to every seat on the line, so a leftover paise can only go
+    // to single-quantity lines; otherwise the total drifts by under 1 paise per seat.
+    let priceEach = basePaise;
+    if (remainder > 0 && t.quantity === 1) {
+      priceEach += 1;
+      remainder -= 1;
+    }
+    appliedTotalPaise += priceEach * t.quantity;
+    return `<Ticket><Id>${escapeXmlText(t.id)}</Id><PriceEach>${priceEach}</PriceEach></Ticket>`;
+  });
+
+  return {
+    xml: `<OrderData><Tickets>${lines.join("")}</Tickets></OrderData>`,
+    appliedTotalPaise,
+  };
+};
+
+/**
+ * Service to execute SOAP UpdateOrder call on a cinema's Vista web service.
+ * Signature at the cinema: udsUpdateOrder(String strTransId, String strOrderData, String strLicense)
+ *
+ * @param {Object} params
+ * @param {string} params.cinemaId - The cinema ID (e.g. CN43)
+ * @param {string} params.strTransId - Temporary transaction ID
+ * @param {string} params.strOrderXml - <OrderData><Tickets><Ticket><Id/><PriceEach/></Ticket>...</Tickets></OrderData>
+ */
+export const updateOrderService = async ({ cinemaId, strTransId, strOrderXml }) => {
+  const cinema = await Cinema.findOne({ cinemaId });
+  if (!cinema) {
+    throw new Error(`Cinema with ID ${cinemaId} not found`);
+  }
+  const licenseString = getCinemaLicenseString(cinema, cinemaId);
+  console.log(`[updateOrderService] UpdateOrder for transId ${strTransId}: ${strOrderXml}`);
+  return executeCinemaCommand(cinema, "UpdateOrder", [strTransId, strOrderXml, licenseString]);
+};
+
+const INVALID_COMMAND_CODES = new Set([1, -45]);
+const isInvalidCommand = (res) =>
+  INVALID_COMMAND_CODES.has(res?.intException) || /invalid command/i.test(res?.strException || "");
+
+/**
+ * Parses the strData returned by AddSeatsEx into the same property shape the central
+ * AddSeats API returns (curTotal, curTicketsTotal, intBookId, ...) plus strOrderData.
+ */
+const parseAddSeatsExData = async (strData) => {
+  const properties = {};
+  if (!strData) return properties;
+
+  const parsed = await parseStringPromise(strData, { tagNameProcessors: [stripPrefix] });
+  const rootKey = Object.keys(parsed)[0];
+  const root = parsed[rootKey];
+
+  if (/^orderdata$/i.test(rootKey)) {
+    // strData is the order XML itself
+    properties.strOrderData = strData;
+    return properties;
   }
 
-  // If UpdateOrder returns invalid command (-45), try blnUpdateOrder
-  if (!res.success && res.intException === -45) {
-    try {
-      res = await executeSoap("blnUpdateOrder", strTransId, strOrderXml, licenseString, "", true);
-    } catch (e) {
-      console.warn("[updateOrderService] blnUpdateOrder retry failed:", e.message);
+  for (const key of Object.keys(root || {})) {
+    if (key === "$") continue;
+    const val = Array.isArray(root[key]) ? root[key][0] : root[key];
+    if (/^strorderdata$/i.test(key)) {
+      // Either an escaped XML string or a nested OrderData element
+      properties.strOrderData =
+        typeof val === "string"
+          ? val
+          : new Builder({ headless: true, rootName: "OrderData" }).buildObject(val?.OrderData?.[0] || val);
+    } else if (/^orderdata$/i.test(key) && typeof val === "object") {
+      properties.strOrderData = new Builder({ headless: true, rootName: "OrderData" }).buildObject(val);
+    } else {
+      properties[key] = typeof val === "object" && val !== null && "_" in val ? val._ : val;
     }
   }
+  return properties;
+};
 
-  // If unauthorized on direct, retry via relay
-  if (!res.success && res.intException === -3) {
-    try {
-      res = await executeSoap("UpdateOrder", strTransId, strOrderXml, licenseString, "", true);
-    } catch (e) {
-      console.warn("[updateOrderService] Relay retry failed:", e.message);
-    }
+/**
+ * Adds seats through blnAddSeatsEx directly on the cinema so the order carries the
+ * strOrderData (real ticket line Ids) that UpdateOrder needs for discounts.
+ *
+ * Returns { success, properties, orderTickets } on success. On failure returns
+ * { success: false, seatsMayBeHeld, ... } — seatsMayBeHeld tells the caller whether the
+ * transaction must be cancelled before anything else is tried on it.
+ */
+export const addSeatsExViaCinema = async ({ cinemaId, strTransId, lngSessionId, ticketTypeCode, quantity }) => {
+  const cinema = await Cinema.findOne({ cinemaId });
+  if (!cinema) {
+    throw new Error(`Cinema with ID ${cinemaId} not found`);
+  }
+  const licenseString = getCinemaLicenseString(cinema, cinemaId);
+  const branchCode = cinema.cinemaBranchCode || "";
+  const orderXml =
+    `<Order><Tickets><Ticket><TicketTypeCode>${escapeXmlText(ticketTypeCode)}</TicketTypeCode>` +
+    `<Quantity>${Number(quantity)}</Quantity><Price>-1</Price></Ticket></Tickets></Order>`;
+
+  // Same convention as UpdateOrder/ContinueTrans (uds*: trans first, license last);
+  // older cinema builds only know the documented bln* form with the cinema code first.
+  const attempts = [
+    ["AddSeatsEx", [strTransId, lngSessionId, orderXml, "false", "", licenseString]],
+    ["blnAddSeatsEx", [branchCode, strTransId, lngSessionId, orderXml, "false", ""]],
+  ];
+
+  let res = null;
+  for (const [cmd, params] of attempts) {
+    res = await executeCinemaCommand(cinema, cmd, params);
+    console.log(`[addSeatsExViaCinema] ${cmd} for transId ${strTransId}:`, {
+      success: res.success,
+      intException: res.intException,
+      strException: res.strException?.slice(0, 300),
+    });
+    if (!isInvalidCommand(res)) break;
   }
 
-  // If failed with format error, try Pattern 2 with branchCode: branchCode, strTransId, strOrderXml, licenseString
-  if (!res.success && res.intException !== -3 && res.intException !== -45 && branchCode) {
-    try {
-      const res2 = await executeSoap("UpdateOrder", branchCode, strTransId, strOrderXml, licenseString, true);
-      if (res2.success) {
-        res = res2;
-      }
-    } catch (retryErr) {
-      console.warn("UpdateOrder Pattern 2 retry failed:", retryErr.message);
-    }
+  if (!res.success) {
+    return {
+      success: false,
+      seatsMayBeHeld: false,
+      intException: res.intException,
+      strException: res.strException,
+    };
   }
 
-  return res;
+  let properties = {};
+  try {
+    properties = await parseAddSeatsExData(res.strData);
+  } catch (err) {
+    console.warn("[addSeatsExViaCinema] Could not parse strData:", err.message);
+  }
+  const orderTickets = await parseOrderTickets(properties.strOrderData);
+  const hasTotals = properties.curTicketsTotal !== undefined || properties.curTotal !== undefined;
+
+  if (!hasTotals || orderTickets.length === 0) {
+    return {
+      success: false,
+      seatsMayBeHeld: true,
+      strException: `AddSeatsEx succeeded but response was missing ${!hasTotals ? "totals" : "ticket order lines"}`,
+      rawData: res.strData?.slice(0, 2000),
+    };
+  }
+
+  // Concessions Vista attaches automatically (e.g. mandatory 3D glasses) must be tendered at
+  // commit. If the response omits curFoodTotal, derive it from the totals.
+  if (properties.curFoodTotal === undefined && properties.curTotal !== undefined) {
+    const derivedFood =
+      (Number(properties.curTotal) || 0) -
+      (Number(properties.curTicketsTotal) || 0) -
+      (Number(properties.curBookingFee) || 0);
+    properties.curFoodTotal = derivedFood > 0 ? Number(derivedFood.toFixed(2)) : 0;
+  }
+
+  return { success: true, properties, orderTickets };
 };
 
 /**
@@ -426,4 +549,20 @@ export const continueTransService = async ({ cinemaId, strTransId }) => {
     intException,
     strException,
   };
+};
+
+/**
+ * Cinemas where seats are added via AddSeatsEx and coupon prices are pushed to Vista with
+ * UpdateOrder. Set VISTA_UPDATE_ORDER_CINEMAS to a comma-separated list (e.g. "CN04,CN21")
+ * or "*" for all cinemas. Everywhere else the legacy flow is used: Vista keeps the full
+ * price and the commit is tendered at that full price.
+ */
+export const isVistaUpdateOrderEnabled = (cinemaId) => {
+  const raw = String(process.env.VISTA_UPDATE_ORDER_CINEMAS || "").trim();
+  if (!raw || !cinemaId) return false;
+  if (raw === "*") return true;
+  return raw
+    .split(",")
+    .map((c) => c.trim().toUpperCase())
+    .includes(String(cinemaId).trim().toUpperCase());
 };

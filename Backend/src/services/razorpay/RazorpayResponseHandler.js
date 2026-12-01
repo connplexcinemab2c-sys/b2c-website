@@ -82,16 +82,20 @@ export const callVistaCommitWithRetry = async (vistaConfig, retries = 3, delayMs
       ) {
         return response;
       }
-      // Do not retry definitive business errors where seats were already sold to another customer
-      if (dataStr.includes("Seat not available") || dataStr.includes("Seat already sold") || dataStr.includes("SeatAlreadyAllocated")) {
-        return response;
-      }
-      if (attempt < retries) {
+      // The central API could not reach the cinema, so the commit never ran: safe to retry.
+      const cinemaUnreachable =
+        /unable to connect|could not connect|timed out|underlying connection was closed|remote name could not be resolved/i.test(
+          dataStr
+        );
+      if (cinemaUnreachable && attempt < retries) {
         const backoff = delayMs * attempt;
-        console.warn(`[VistaRetry] Attempt ${attempt} returned non-success, retrying in ${backoff}ms...`);
+        console.warn(`[VistaRetry] Cinema unreachable on attempt ${attempt}, retrying in ${backoff}ms...`);
         await new Promise((r) => setTimeout(r, backoff));
         continue;
       }
+      // Vista answered with a definitive failure. Per the Bigtree Remote API doc, a failed
+      // CommitBookEx means the transaction must be re-initiated, so resending it cannot succeed.
+      console.warn(`[VistaRetry] Commit rejected by Vista on attempt ${attempt}, not retrying:`, dataStr.slice(0, 300));
       return response;
     } catch (err) {
       const errStr = String(err?.response?.data || err?.message || "");
@@ -590,7 +594,7 @@ export const paymentResponse = async (req, res) => {
 
     // ── 17. Call Vista CommitBookingEx with retries, timeout protection & CW fallback
     try {
-      const { response, commitError, isAlreadyCommitted } =
+      const { response, commitError, isAlreadyCommitted, multipayment } =
         await executeVistaCommitWithDiscountFallback({
           callCommit: callVistaCommitWithRetry,
           baseUrl: vistaBaseUrl,
@@ -641,7 +645,11 @@ export const paymentResponse = async (req, res) => {
       if (isNetworkTimeout) {
         console.warn(`[VistaTimeout] Network timeout occurred for ${transId}. Verifying transaction state before failing...`);
         try {
-          const verifyRes = await axios.request({ ...vistaConfig, timeout: 8000 });
+          const verifyRes = await axios.request({
+            method: "get",
+            url: `${vistaBaseUrl}&MultiPaymentDetails=${multipayment}`,
+            timeout: 8000,
+          });
           const verifyStr = JSON.stringify(verifyRes?.data || "");
           if (
             verifyRes?.data?.Status == 1 ||
