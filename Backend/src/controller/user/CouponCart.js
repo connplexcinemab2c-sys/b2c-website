@@ -694,9 +694,7 @@ export const removeCouponFromCart = async (req, res) => {
     const { transId, couponCode, cinemaId } = req.body;
     const findRecord = await Transaction.findOne({
       initTransId: transId,
-      "coupan.coupanCode": couponCode,
     });
-    // console.log(transId, couponCode, findRecord,"removeCouponFromCart");
     if (!findRecord) {
       return res.status(404).json({
         status: StatusCodes.NOT_FOUND,
@@ -705,11 +703,12 @@ export const removeCouponFromCart = async (req, res) => {
       });
     }
 
-    if (findRecord.coupan?.lngSessionId && cinemaId) {
+    const activeCouponCode = findRecord.coupan?.coupanCode || couponCode;
+    if (findRecord.coupan?.lngSessionId && cinemaId && activeCouponCode) {
       try {
         const response = await rollbackCoupanService({
           lngSessionId: findRecord.coupan.lngSessionId,
-          coupanCode: couponCode,
+          coupanCode: activeCouponCode,
           cinemaId: cinemaId,
         });
         if (!response?.blnSuccess?.includes("true")) {

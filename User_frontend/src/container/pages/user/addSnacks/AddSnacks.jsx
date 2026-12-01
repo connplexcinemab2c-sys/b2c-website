@@ -581,33 +581,35 @@ function AddSnacks() {
   // console.log({isRemovingCoupon},"snack");
 
   const handleRemoveCoupon = async (coupon, transId) => {
-    console.log(coupon, ":coupon121");
-    if (isRemovingCoupon?.isRemoving) return;
+    if (isRemovingCoupon?.isRemoving) return false;
 
-    const couponCodeStr = typeof coupon === "object" ? coupon?.couponTitle : coupon;
+    const couponCodeStr =
+      typeof coupon === "object" ? coupon?.couponTitle || coupon?.coupanCode || "" : String(coupon || "");
+    if (!couponCodeStr.trim()) {
+      return false;
+    }
+
     setIsRemovingCoupon({ couponCode: couponCodeStr, isRemoving: true });
     const payload = {
       transId,
-      couponCode: couponCodeStr,
+      couponCode: couponCodeStr.trim(),
       cinemaId: stateData?.cinemaData?.cinemaData?._id,
     };
     try {
-      if (coupon === "") {
-        setIsRemovingCoupon({ couponCode: "", isRemoving: false });
-        return;
-      }
       const response = await PagesIndex.apiPostHandler(
         PagesIndex.Api.REMOVE_CART_COUPON,
         payload,
         userToken
       );
-      // console.log(response, ":response");
       if (response?.status === 200) {
-        // PagesIndex.toast.success("Coupon removed successfully");
+        return true;
       }
+      PagesIndex.toast.error(response?.message || "Failed to remove coupon");
+      return false;
     } catch (error) {
       console.error("Error removing coupon:", error);
       PagesIndex.toast.error("Failed to remove coupon");
+      return false;
     } finally {
       setIsRemovingCoupon({ couponCode: "", isRemoving: false });
     }

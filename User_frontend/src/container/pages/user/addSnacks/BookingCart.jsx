@@ -263,7 +263,7 @@ console.log({selectedFood});
       autoApply: isAutoApply,
       transId: stateData?.cinemaData?.transactionId,
       deviceType: "website",
-      userTicketSpentAmount: Number(ticketCart?.totalAfterDiscount.toFixed(2)),
+      userTicketSpentAmount: Number((ticketCart?.totalAfterDiscount || 0).toFixed(2)),
       quantity: stateData?.cinemaData?.selectedSeats.length,
       rewardCoins: appliedRewardPoints,
       utm_source: activeUtm?.utm_source || "direct",
@@ -395,17 +395,30 @@ console.log({selectedFood});
 
   // console.log(appliedCoupon, ":appliedCoupon");
   const handleRemoveCoupon = async (coupon) => {
-    // console.log(coupon, ":coupon");
     if (isRemovingCoupon?.isRemoving) return;
 
-    try {
-      // console.log("Removing coupon:", coupon);
-      await handleRollbackCoupon(coupon, stateData?.cinemaData?.transactionId);
-      const remainingCoupon = Array.isArray(totalAppliedCoupon)
-        ? totalAppliedCoupon.filter((item) => (item?.couponTitle || item) !== coupon)
-        : [];
+    const couponCodeStr =
+      typeof coupon === "object"
+        ? coupon?.couponTitle || coupon?.coupanCode || ""
+        : String(coupon || "");
+    if (!couponCodeStr.trim()) return;
 
+    try {
+      await handleRollbackCoupon(couponCodeStr, stateData?.cinemaData?.transactionId);
+      const targetUpper = couponCodeStr.trim().toUpperCase();
+      const filterCoupons = (list) =>
+        Array.isArray(list)
+          ? list.filter((item) => {
+              const code = typeof item === "object" ? item?.couponTitle || item?.coupanCode || "" : String(item || "");
+              return code.trim().toUpperCase() !== targetUpper;
+            })
+          : [];
+
+      const remainingCoupon = filterCoupons(totalAppliedCoupon);
+      setTotalAppliedCoupon(remainingCoupon);
       setAppliedCoupon(remainingCoupon);
+      setCoupenCode("");
+      setCoupenCodeError("");
     } catch (error) {
       console.error("Error removing coupon:", error);
     }
@@ -417,9 +430,14 @@ console.log({selectedFood});
     fromText,
     couponType
   ) => {
-    // appliedCoupon.push(couponCode);
-    setIsRemovingCoupon({ couponCode: couponCode, isRemoving: true });
-    if (!totalAppliedCoupon.includes(couponCode)) {
+    const normalizedNew = String(couponCode || "").trim().toUpperCase();
+    const alreadyApplied = Array.isArray(totalAppliedCoupon) && totalAppliedCoupon.some((item) => {
+      const code = typeof item === "object" ? item?.couponTitle || item?.coupanCode || "" : String(item || "");
+      return code.trim().toUpperCase() === normalizedNew;
+    });
+
+    if (!alreadyApplied) {
+      setIsRemovingCoupon({ couponCode: couponCode, isRemoving: true });
       let newCouponAdded = [...totalAppliedCoupon, couponCode];
       setAppliedCoupon(newCouponAdded);
 
