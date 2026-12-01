@@ -403,8 +403,9 @@ const parseAddSeatsExData = async (strData) => {
 };
 
 /**
- * Adds seats through blnAddSeatsEx directly on the cinema so the order carries the
- * strOrderData (real ticket line Ids) that UpdateOrder needs for discounts.
+ * Adds seats directly on the cinema with blnOrderXml=true (the web-service equivalent of
+ * blnAddSeatsEx) so the order carries the strOrderData (real ticket line Ids) that
+ * UpdateOrder needs for discounts.
  *
  * Returns { success, properties, orderTickets } on success. On failure returns
  * { success: false, seatsMayBeHeld, ... } — seatsMayBeHeld tells the caller whether the
@@ -416,35 +417,30 @@ export const addSeatsExViaCinema = async ({ cinemaId, strTransId, lngSessionId, 
     throw new Error(`Cinema with ID ${cinemaId} not found`);
   }
   const licenseString = getCinemaLicenseString(cinema, cinemaId);
-  const branchCode = cinema.cinemaBranchCode || "";
-  const orderXml =
-    `<Order><Tickets><Ticket><TicketTypeCode>${escapeXmlText(ticketTypeCode)}</TicketTypeCode>` +
-    `<Quantity>${Number(quantity)}</Quantity><Price>-1</Price></Ticket></Tickets></Order>`;
 
-  // Same convention as UpdateOrder/ContinueTrans (uds*: trans first, license last);
-  // older cinema builds only know the documented bln* form with the cinema code first.
-  const attempts = [
-    ["AddSeatsEx", [strTransId, lngSessionId, orderXml, "false", "", licenseString]],
-    ["blnAddSeatsEx", [branchCode, strTransId, lngSessionId, orderXml, "false", ""]],
-  ];
-
-  let res = null;
-  for (const [cmd, params] of attempts) {
-    res = await executeCinemaCommand(cinema, cmd, params);
-    console.log(`[addSeatsExViaCinema] ${cmd} for transId ${strTransId}:`, {
-      success: res.success,
-      intException: res.intException,
-      strException: res.strException?.slice(0, 300),
-    });
-    if (!isInvalidCommand(res)) break;
-  }
+  // Signature reported by the cinema service itself:
+  //   udsAddSeats(strTransId, intSessId, strTypeCode, intQty, strUserSelectedSeating,
+  //               strLicense, blnIsPaid, blnOrderXml, blnVariablePrice, strAmount)
+  // blnOrderXml=true makes Vista return the strOrderData that UpdateOrder needs.
+  const params = [strTransId, lngSessionId, ticketTypeCode, quantity, "false", licenseString, "false", "true", "false", ""];
+  const res = await executeCinemaCommand(cinema, "AddSeats", params);
+  console.log(`[addSeatsExViaCinema] AddSeats(orderXml) for transId ${strTransId}:`, {
+    success: res.success,
+    intException: res.intException,
+    strException: res.strException?.slice(0, 300),
+    strData: res.strData?.slice(0, 500),
+  });
 
   if (!res.success) {
     return {
       success: false,
-      seatsMayBeHeld: false,
+      // Only an unknown command is guaranteed to have done nothing in Vista; the central
+      // AddSeats may then be tried on the same transaction. For anything else the caller
+      // must cancel the transaction (Vista may still be processing it).
+      seatsMayBeHeld: !isInvalidCommand(res),
       intException: res.intException,
       strException: res.strException,
+      rawData: res.strData?.slice(0, 2000),
     };
   }
 
@@ -461,7 +457,7 @@ export const addSeatsExViaCinema = async ({ cinemaId, strTransId, lngSessionId, 
     return {
       success: false,
       seatsMayBeHeld: true,
-      strException: `AddSeatsEx succeeded but response was missing ${!hasTotals ? "totals" : "ticket order lines"}`,
+      strException: `AddSeats(orderXml) succeeded but response was missing ${!hasTotals ? "totals" : "ticket order lines"}`,
       rawData: res.strData?.slice(0, 2000),
     };
   }
