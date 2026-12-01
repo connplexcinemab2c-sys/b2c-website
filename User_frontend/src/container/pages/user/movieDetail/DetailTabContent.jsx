@@ -250,7 +250,10 @@ function DetailTabContent({
         ...e,
         timings: e.timings?.filter((el) => {
           const validTime = timings.some((ele) => {
-            const startTime = PagesIndex.moment(el.startTime).format("HH:mm");
+            const startTime = PagesIndex.formatShowDateTime(
+              el.startTime,
+              "HH:mm"
+            );
             return (
               PagesIndex.moment(startTime, "HH:mm").format("X") <=
                 +PagesIndex.moment(ele.endTime, "HH:mm").format("X") &&
@@ -435,7 +438,7 @@ function DetailTabContent({
   const renderTimingLabel = (res) => {
     return (
       <>
-        {PagesIndex.moment(res.startTime).format("hh:mm A")}
+        {PagesIndex.formatShowDateTime(res.startTime, "hh:mm A")}
         <Index.Typography
           variant="span"
           component="span"
@@ -598,7 +601,7 @@ function DetailTabContent({
           state: {
             cId: item.cinemaDetails?.cinemaId,
             c_Id: item.cinemaDetails?._id,
-            show_Time: PagesIndex.moment(res.startTime).format("hh:mm A"),
+            show_Time: PagesIndex.formatShowDateTime(res.startTime, "hh:mm A"),
             showDate: selectedDate,
             priceDetails: res?.priceDetails,
             sessionId: res?.sid,
@@ -622,7 +625,7 @@ function DetailTabContent({
             state: {
               cId: item.cinemaDetails?.cinemaId,
               c_Id: item.cinemaDetails?._id,
-              show_Time: PagesIndex.moment(res.startTime).format("hh:mm A"),
+              show_Time: PagesIndex.formatShowDateTime(res.startTime, "hh:mm A"),
               showDate: selectedDate,
               priceDetails: res?.priceDetails,
               filmCode: movieDetail?.filmCode,

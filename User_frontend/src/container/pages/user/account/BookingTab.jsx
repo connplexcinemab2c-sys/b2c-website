@@ -148,13 +148,15 @@ function BookingTab({ bookingList }) {
                             >
                             {  item?.showId?.sessionRealShow ?(
                               <>
-                              {PagesIndex.moment(
-                                item?.showId?.sessionRealShow
-                              ).format("MMM DD, YYYY")}{" "}
+                              {PagesIndex.formatShowDateTime(
+                                item?.showId?.sessionRealShow,
+                                "MMM DD, YYYY"
+                              )}{" "}
                               |{" "}
-                              {PagesIndex.moment(
-                                item?.showId?.sessionRealShow
-                              ).format("hh:mm A")}</>
+                              {PagesIndex.formatShowDateTime(
+                                item?.showId?.sessionRealShow,
+                                "hh:mm A"
+                              )}</>
                             ): "-"}
                             </Index.Typography>
                           </Index.Box>

@@ -92,13 +92,15 @@ function BookingHistory() {
                     component="p"
                     className="booking-detail-content"
                   >
-                    {PagesIndex.moment(
-                      bookingDetails?.showId?.sessionRealShow
-                    ).format("MMM DD, YYYY")}{" "}
+                    {PagesIndex.formatShowDateTime(
+                      bookingDetails?.showId?.sessionRealShow,
+                      "MMM DD, YYYY"
+                    )}{" "}
                     |{" "}
-                    {PagesIndex.moment(
-                      bookingDetails?.showId?.sessionRealShow
-                    ).format("hh:mm A")}
+                    {PagesIndex.formatShowDateTime(
+                      bookingDetails?.showId?.sessionRealShow,
+                      "hh:mm A"
+                    )}
                   </Index.Typography>
                   <Index.Typography
                     variant="p"

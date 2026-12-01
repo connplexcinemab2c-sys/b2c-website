@@ -719,12 +719,12 @@ export const ticketBooked = async (res, strTransId, response, user) => {
   let smsUrl = `${process.env.M_TICKET_URL}/${strTransId}`;
   // let smsUrl = `cnpx.in/t/${strTransId}`;
 
-  const movieDate = moment(bookingDetails.showId.sessionRealShow).format(
-    "DD-MM-YYYY"
-  );
-  const movieShow = moment(bookingDetails.showId.sessionRealShow).format(
-    "hh:mm:ss"
-  );
+  const movieDate = moment(bookingDetails.showId.sessionRealShow)
+    .utcOffset("+05:30")
+    .format("DD-MM-YYYY");
+  const movieShow = moment(bookingDetails.showId.sessionRealShow)
+    .utcOffset("+05:30")
+    .format("hh:mm:ss");
   const message = `Your ticket is booked for ${bookingDetails.movieId.name} movie on ${movieDate}. Here is your ticket for the quick reference: ${smsUrl} VCS industries limited`;
   // `Your ticket is booked for ${bookingDetails.movieId.name} movie at ${movieShow} on ${movieDate}.`;
   let data = {

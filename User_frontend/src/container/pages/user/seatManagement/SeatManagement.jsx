@@ -222,7 +222,7 @@ function SeatManagement() {
             )) ||
           res.data.find(
             (data) =>
-              PagesIndex.moment(data?.sessionRealShow).format("hh:mm A") ===
+              PagesIndex.formatShowDateTime(data?.sessionRealShow, "hh:mm A") ===
               location.state?.show_Time
           ) ||
           shows[0] ||
@@ -237,7 +237,7 @@ function SeatManagement() {
         setShowId(matchedShowId);
         if (selectedShow?.sessionRealShow) {
           setSelectedShowTiming(
-            PagesIndex.moment(selectedShow.sessionRealShow).format("hh:mm A")
+            PagesIndex.formatShowDateTime(selectedShow.sessionRealShow, "hh:mm A")
           );
         }
         if (matchedPGroupCode) {
@@ -941,7 +941,8 @@ function SeatManagement() {
                   <PagesIndex.Button
                     key={item?._id}
                     className={`movie-timing ${
-                      PagesIndex.moment(item.sessionRealShow).format(
+                      PagesIndex.formatShowDateTime(
+                        item.sessionRealShow,
                         "hh:mm A"
                       ) === selectedShowTiming
                         ? "selected"
@@ -949,7 +950,8 @@ function SeatManagement() {
                     }`}
                     onClick={() => {
                       setSelectedShowTiming(
-                        PagesIndex.moment(item.sessionRealShow).format(
+                        PagesIndex.formatShowDateTime(
+                          item.sessionRealShow,
                           "hh:mm A"
                         )
                       );
@@ -958,7 +960,10 @@ function SeatManagement() {
                       setShowId(item?._id);
                     }}
                   >
-                    {PagesIndex.moment(item.sessionRealShow).format("hh:mm A")}
+                    {PagesIndex.formatShowDateTime(
+                      item.sessionRealShow,
+                      "hh:mm A"
+                    )}
                     <Index.Typography
                       variant="span"
                       component="span"

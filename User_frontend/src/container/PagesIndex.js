@@ -65,6 +65,7 @@ import { Swiper, SwiperSlide } from "swiper/react";
 import { Autoplay, EffectFade, Navigation, FreeMode } from "swiper/modules";
 import ReportIssueModal from "../components/common/ReportIssueModal";
 import InvestorSection from "./pages/user/investorSection/InvestorSection";
+import { formatShowDateTime } from "../utils/dateTimeHelpers";
 
 
 
@@ -134,6 +135,7 @@ const PagesIndex = {
   ListItem,
   updateMovieFilter,
   InvestorSection,
-  redeemWelcomeGiftSchema
+  redeemWelcomeGiftSchema,
+  formatShowDateTime
 };
 export default PagesIndex;

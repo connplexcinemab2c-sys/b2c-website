@@ -320,7 +320,8 @@ export default function CinemaInner({ props }) {
         ...e,
         shows: e.shows?.filter((el) => {
           const validTime = timings.some((ele) => {
-            const startTime = PagesIndex.moment(el.sessionRealShow).format(
+            const startTime = PagesIndex.formatShowDateTime(
+              el.sessionRealShow,
               "HH:mm"
             );
             return (
@@ -932,9 +933,10 @@ export default function CinemaInner({ props }) {
                                                 state: {
                                                   cId: cinemaDetails?.cinemaId,
                                                   c_Id: cinemaDetails?._id,
-                                                  show_Time: PagesIndex.moment(
-                                                    res.sessionRealShow
-                                                  ).format("hh:mm A"),
+                                                  show_Time: PagesIndex.formatShowDateTime(
+                                                    res.sessionRealShow,
+                                                    "hh:mm A"
+                                                  ),
                                                   showDate: selectedDate,
                                                   sessionId: res?.sessionId,
                                                   showId: res?._id,
@@ -959,9 +961,10 @@ export default function CinemaInner({ props }) {
                                                 state: {
                                                   cId: cinemaDetails?.cinemaId,
                                                   c_Id: cinemaDetails?._id,
-                                                  show_Time: PagesIndex.moment(
-                                                    res.sessionRealShow
-                                                  ).format("hh:mm A"),
+                                                  show_Time: PagesIndex.formatShowDateTime(
+                                                    res.sessionRealShow,
+                                                    "hh:mm A"
+                                                  ),
                                                   showDate: selectedDate,
                                                   sessionId: res?.sessionId,
                                                   showId: res?._id,
@@ -973,9 +976,10 @@ export default function CinemaInner({ props }) {
                                         }
                                       }}
                                     >
-                                      {PagesIndex.moment(
-                                        res?.sessionRealShow
-                                      ).format("hh:mm A")}
+                                      {PagesIndex.formatShowDateTime(
+                                        res?.sessionRealShow,
+                                        "hh:mm A"
+                                      )}
                                       <Index.Typography
                                         variant="span"
                                         component="span"

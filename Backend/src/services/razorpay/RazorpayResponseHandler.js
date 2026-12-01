@@ -789,7 +789,9 @@ export const _handleBookingSuccess = async (strTransId, vistaResponse, user) => 
   }
 
   const smsUrl = `${process.env.M_TICKET_URL}/${strTransId}`;
-  const movieDate = moment(bookingDetails?.showId?.sessionRealShow).format("DD-MM-YYYY");
+  const movieDate = moment(bookingDetails?.showId?.sessionRealShow)
+    .utcOffset("+05:30")
+    .format("DD-MM-YYYY");
   const message =
     `Your ticket is booked for ${bookingDetails?.movieId?.name} movie on ${movieDate}. ` +
     `Here is your ticket for quick reference: ${smsUrl} VCS industries limited`;

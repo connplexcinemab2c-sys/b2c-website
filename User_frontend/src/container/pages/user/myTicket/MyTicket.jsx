@@ -155,15 +155,17 @@ export default function MyTicket() {
                   className="movie-time"
                 >
                   <span>
-                    {PagesIndex.moment(
-                      bookingDetails?.showId?.sessionRealShow
-                    ).format("DD MMM YYYY")}
+                    {PagesIndex.formatShowDateTime(
+                      bookingDetails?.showId?.sessionRealShow,
+                      "DD MMM YYYY"
+                    )}
                   </span>{" "}
                   |{" "}
                   <span>
-                    {PagesIndex.moment(
-                      bookingDetails?.showId?.sessionRealShow
-                    ).format("hh:mm A")}
+                    {PagesIndex.formatShowDateTime(
+                      bookingDetails?.showId?.sessionRealShow,
+                      "hh:mm A"
+                    )}
                   </span>
                 </Index.Typography>
               </Index.Box>
