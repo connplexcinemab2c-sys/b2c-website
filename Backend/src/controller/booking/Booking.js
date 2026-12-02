@@ -396,6 +396,7 @@ export const addSeats = async (req, res) => {
               ? `AddSeatsEx successful (${exResult.orderTickets.length} ticket line(s))`
               : `AddSeatsEx failed: ${exResult.strException || "unknown error"}`,
             seatsMayBeHeld: exResult.seatsMayBeHeld,
+            intException: exResult.intException,
             rawData: exResult.rawData,
             timestamp: new Date().toISOString(),
           },

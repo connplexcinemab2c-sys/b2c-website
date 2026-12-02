@@ -366,6 +366,17 @@ const INVALID_COMMAND_CODES = new Set([1, -45]);
 const isInvalidCommand = (res) =>
   INVALID_COMMAND_CODES.has(res?.intException) || /invalid command/i.test(res?.strException || "");
 
+// bgProperty names (upper case on the wire) -> the keys the central AddSeats API uses.
+const BG_PROPERTY_KEYS = Object.fromEntries(
+  [
+    "intMaxAvail", "intSeatsAvail", "curTicketsTotal", "curTicketsTax", "curFoodTotal", "curFoodTax",
+    "curBookingFee", "curBookingFeeTax", "curTotal", "curTotalTax",
+    "curTicketsTax1", "curTicketsTax2", "curTicketsTax3", "curTicketsTax4",
+    "curFoodTax1", "curFoodTax2", "curFoodTax3", "curFoodTax4",
+    "strSeatDataEx", "strSeatInfo", "intBookId", "lngAuditNumber", "strBookId", "strOrderData",
+  ].map((k) => [k.toUpperCase(), k])
+);
+
 /**
  * Parses the strData returned by AddSeatsEx into the same property shape the central
  * AddSeats API returns (curTotal, curTicketsTotal, intBookId, ...) plus strOrderData.
@@ -377,6 +388,18 @@ const parseAddSeatsExData = async (strData) => {
   const parsed = await parseStringPromise(strData, { tagNameProcessors: [stripPrefix] });
   const rootKey = Object.keys(parsed)[0];
   const root = parsed[rootKey];
+
+  // Cinema services answer as <bgData><bgProperty Name="CURTOTAL" Type="Single" Value="250"/>...
+  if (/^bgdata$/i.test(rootKey)) {
+    for (const prop of root?.bgProperty || []) {
+      const name = String(prop?.$?.Name || "").trim();
+      if (!name) continue;
+      const key = BG_PROPERTY_KEYS[name.toUpperCase()] || name;
+      // Kept as strings, like the central AddSeats API returns them.
+      properties[key] = String(prop.$.Value ?? "");
+    }
+    return properties;
+  }
 
   if (/^orderdata$/i.test(rootKey)) {
     // strData is the order XML itself
@@ -421,8 +444,13 @@ export const addSeatsExViaCinema = async ({ cinemaId, strTransId, lngSessionId, 
   // Signature reported by the cinema service itself:
   //   udsAddSeats(strTransId, intSessId, strTypeCode, intQty, strUserSelectedSeating,
   //               strLicense, blnIsPaid, blnOrderXml, blnVariablePrice, strAmount)
-  // blnOrderXml=true makes Vista return the strOrderData that UpdateOrder needs.
-  const params = [strTransId, lngSessionId, ticketTypeCode, quantity, "false", licenseString, "false", "true", "false", ""];
+  // This is how the cinema runs blnAddSeatsEx: with blnOrderXml=true, strTypeCode carries the
+  // order XML from the Remote API doc instead of a bare ticket-type code, and Vista then sets
+  // strOrderData (the ticket line Ids UpdateOrder needs). A bare code gives a plain AddSeats.
+  const orderXml =
+    `<Order><Tickets><Ticket><TicketTypeCode>${escapeXmlText(ticketTypeCode)}</TicketTypeCode>` +
+    `<Quantity>${Number(quantity) || 1}</Quantity><Price>-1</Price></Ticket></Tickets></Order>`;
+  const params = [strTransId, lngSessionId, orderXml, quantity, "false", licenseString, "false", "true", "false", ""];
   const res = await executeCinemaCommand(cinema, "AddSeats", params);
   console.log(`[addSeatsExViaCinema] AddSeats(orderXml) for transId ${strTransId}:`, {
     success: res.success,
