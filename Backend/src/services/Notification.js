@@ -338,14 +338,12 @@ export const globalNotification = async () => {
           users = await User.find({
             _id: { $in: userIdsFromTransactions },
             deletedStatus: 0,
-            fcmToken: { $nin: ["", null] },
           }).select("_id fcmToken");
         }
       } else {
-        // Send to all users
+        // Send to all active users
         users = await User.find({
           deletedStatus: 0,
-          fcmToken: { $nin: ["", null] },
         }).select("_id fcmToken");
       }
 
@@ -353,16 +351,7 @@ export const globalNotification = async () => {
         console.log(
           `No users found for notification ID: ${notification._id}. Skipping.`
         );
-        // We can optionally mark it as 'sent' if we don't want to retry
-        // await GlobalNotification.findByIdAndUpdate(notification._id, { isSend: true });
         continue; // Skip to the next notification
-      }
-
-      const fcmTokens = users.map((user) => user.fcmToken);
-
-      if (!fcmTokens.length) {
-        console.log("No fcmToken found for the targeted users");
-        continue;
       }
 
       const plainText = htmlToText(notification.description, {
@@ -376,39 +365,41 @@ export const globalNotification = async () => {
         text: plainText ?? "",
       }));
 
-      await Notification.insertMany(data);
+      for (const batch of chunkArray(data, 5000)) {
+        await Notification.insertMany(batch);
+      }
 
-      const image = `${process.env.AWS_IMAGE_URL}${notification.image}`;
+      const fcmTokens = [
+        ...new Set(
+          users
+            .map((user) => user.fcmToken)
+            .filter((token) => typeof token === "string" && token.trim() !== "")
+        ),
+      ];
 
-      const tokenChunks = chunkArray(fcmTokens, 400);
+      if (fcmTokens.length) {
+        const image = notification.image
+          ? `${process.env.AWS_IMAGE_URL}${notification.image}`
+          : undefined;
 
-      let isAnySuccess = false;
+        const tokenChunks = chunkArray(fcmTokens, 400);
 
-      for (const tokens of tokenChunks) {
-        const notificationResponse = await sendNotification(
-          tokens,
-          notification.title,
-          plainText,
-          null,
-          null,
-          image
-        );
-
-        const isSuccess = notificationResponse?.responses?.some(
-          (res) => res.success === true
-        );
-
-        if (isSuccess) {
-          isAnySuccess = true;
+        for (const tokens of tokenChunks) {
+          await sendNotification(
+            tokens,
+            notification.title,
+            plainText,
+            null,
+            null,
+            image
+          );
         }
       }
 
-      // ✅ Update DB only once if any send was successful
-      if (isAnySuccess) {
-        await GlobalNotification.findByIdAndUpdate(notification._id, {
-          isSend: true,
-        });
-      }
+      // Mark as sent once in-app notifications are created and push (if any) is dispatched
+      await GlobalNotification.findByIdAndUpdate(notification._id, {
+        isSend: true,
+      });
     }
   } catch (error) {
     console.log(error);
