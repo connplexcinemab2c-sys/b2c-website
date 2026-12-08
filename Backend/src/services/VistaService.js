@@ -484,13 +484,7 @@ export const showDataSync = async () => {
           const sessionFinishShow = ele.Session_dtmFinishShow;
           const filmFirstShow = ele.Session_dtmFilmFirstShow;
 
-          let screenStatus = ele.Session_strStatus;
-          if (
-            screenStatus === "C" &&
-            (ele.Session_strSalesChannel?.includes("WWW") || Number(ele.Session_intSeatsAvail) > 0)
-          ) {
-            screenStatus = "O";
-          }
+          const screenStatus = ele.Session_strStatus;
 
           const showData = {
             cinemaId: cinemaIdUpper,

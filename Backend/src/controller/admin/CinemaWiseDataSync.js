@@ -254,13 +254,7 @@ export const showSync = async (Cinema_strID, globalSessions = null, cinemaMap = 
 
         const parsedSessionId = parseInt(ele.Session_lngSessionId, 10);
 
-        let screenStatus = ele.Session_strStatus;
-        if (
-          screenStatus === "C" &&
-          (ele.Session_strSalesChannel?.includes("WWW") || Number(ele.Session_intSeatsAvail) > 0)
-        ) {
-          screenStatus = "O";
-        }
+        const screenStatus = ele.Session_strStatus;
 
         const showData = {
           sessionId: parsedSessionId,
@@ -1091,13 +1085,7 @@ export const todayShowSync = async (strCinemaId, preFetchedData = null, cinemaMa
         const sessionFinishShowMatch = (ele.Session_dtmFinishShow || "").match(/\d+/);
         const filmFirstShowMatch = (ele.Session_dtmFilmFirstShow || "").match(/\d+/);
 
-        let screenStatus = ele.Session_strStatus;
-        if (
-          screenStatus === "C" &&
-          (ele.Session_strSalesChannel?.includes("WWW") || Number(ele.Session_intSeatsAvail) > 0)
-        ) {
-          screenStatus = "O";
-        }
+        const screenStatus = ele.Session_strStatus;
 
         const todayShowData = {
           sessionId: ele.Session_lngSessionId,
