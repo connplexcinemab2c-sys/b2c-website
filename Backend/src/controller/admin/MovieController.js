@@ -979,6 +979,13 @@ export const generateUniqueMovie = async (req, res) => {
       webBrowser: browserName,
     });
 
+    cacheHelper.deleteManyCache([
+      cacheKeys.upcomingMovieData,
+      cacheKeys.moviesTodayWithShowsFromAllRegions,
+    ]);
+    cacheHelper.deleteKeysByPrefix("region_movies_data_");
+    cacheHelper.deleteKeysByPrefix("recent_release_region_movie_data_");
+
     return res.status(StatusCodes.OK).json({
       status: StatusCodes.OK,
       message: ResponseMessage.MOVIES_UPDATED,

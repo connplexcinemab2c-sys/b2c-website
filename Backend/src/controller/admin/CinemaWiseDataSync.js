@@ -13,6 +13,11 @@ import Logs from "../../models/Logs.js";
 import cacheHelper from "../../utils/cacheHelper.js";
 import cacheKeys from "../../utils/cacheKeys.js";
 import { createVistaLog } from "../../services/CommanService.js";
+import {
+  applyInheritedMovieMetadata,
+  buildMappedMovieTemplateMap,
+  getFilmSuffix,
+} from "../../utils/movieMetadataSync.js";
 
 dotenv.config();
 const config = {
@@ -47,8 +52,11 @@ export const movieSync = async (strCinemaId, preFetchedData = null, cinemaMap = 
         return cinemaId == strCinemaId;
       });
 
-      // Fetch existing movies for this cinema to avoid individual lookups
-      const existingMovies = await Movies.find({ cinemaId: strCinemaId });
+      // Fetch existing movies for this cinema and mapped templates for same film suffix
+      const [existingMovies, templateMap] = await Promise.all([
+        Movies.find({ cinemaId: strCinemaId }),
+        buildMappedMovieTemplateMap(selectedMovie.map((m) => m.Film_strCode)),
+      ]);
       const existingMovieMap = new Map(existingMovies.map(m => [m.filmCode, m]));
 
       const bulkOps = [];
@@ -72,6 +80,7 @@ export const movieSync = async (strCinemaId, preFetchedData = null, cinemaMap = 
         }
 
         const exist = existingMovieMap.get(filmCode);
+        const mappedTemplate = templateMap.get(getFilmSuffix(filmCode));
         
         // Parsing logic
         const regex = /\(([^)]+)\)/;
@@ -86,57 +95,66 @@ export const movieSync = async (strCinemaId, preFetchedData = null, cinemaMap = 
         const openingDate = openingDateMatch ? new Date(parseInt(openingDateMatch[0], 10)) : new Date();
 
         if (exist) {
+          const updateFields = applyInheritedMovieMetadata(
+            {
+              name: ele.Film_strTitle,
+              signText: ele.Film_strSignText,
+              shortName: ele.Film_strShortName,
+              censorRating: ele.Film_strCensor,
+              description: ele.Film_strDescription,
+              filmDescriptionLong: ele.Film_strDescriptionLong,
+              filmOpeningDate: openingDate,
+              duration: ele.Film_intDuration,
+              languages: languages,
+              filmStatus: ele.Film_strStatus,
+              filmUpcomingFlag: ele.Film_strUpcomingFlag,
+              filmFeatureFlag: ele.Film_strFeatureFlag,
+              filmNowShowingFlag: ele.Film_strNowShowingFlag,
+              cinemaObjectId: cinema ? cinema._id : null,
+            },
+            exist,
+            mappedTemplate
+          );
           bulkOps.push({
             updateOne: {
               filter: { _id: exist._id },
               update: {
-                $set: {
-                  name: ele.Film_strTitle,
-                  signText: ele.Film_strSignText,
-                  shortName: ele.Film_strShortName,
-                  censorRating: ele.Film_strCensor,
-                  description: ele.Film_strDescription,
-                  filmDescriptionLong: ele.Film_strDescriptionLong,
-                  filmOpeningDate: openingDate,
-                  duration: ele.Film_intDuration,
-                  languages: languages,
-                  filmStatus: ele.Film_strStatus,
-                  filmUpcomingFlag: ele.Film_strUpcomingFlag,
-                  filmFeatureFlag: ele.Film_strFeatureFlag,
-                  filmNowShowingFlag: ele.Film_strNowShowingFlag,
-                  cinemaObjectId: cinema ? cinema._id : null,
-                },
+                $set: updateFields,
               },
             },
           });
         } else {
-          const newMovieData = {
-            cinemaId,
-            cinemaObjectId: cinema ? cinema._id : null,
-            category: ele.Film_strContent,
-            name: ele.Film_strTitle,
-            filmCode: ele.Film_strCode,
-            censorRating: ele.Film_strCensor,
-            filmContent: ele.Film_strContent,
-            description: ele.Film_strDescription,
-            shortName: ele.Film_strShortName,
-            signText: ele.Film_strSignText,
-            filmSignSequence: ele.Film_bytSignSequence,
-            filmCategoryCode: ele.FilmCat_strCode,
-            filmCategoryShortName: ele.FilmCat_strShortName,
-            children: ele.Film_strChildren,
-            duration: ele.Film_intDuration,
-            filmStatus: ele.Film_strStatus,
-            filmUpcomingFlag: ele.Film_strUpcomingFlag,
-            filmFeatureFlag: ele.Film_strFeatureFlag,
-            filmNowShowingFlag: ele.Film_strNowShowingFlag,
-            filmOpeningDate: openingDate,
-            filmDescriptionLong: ele.Film_strDescriptionLong,
-            status: 1,
-            languages,
-            cast: castMembersString,
-            isActive: true,
-          };
+          const newMovieData = applyInheritedMovieMetadata(
+            {
+              cinemaId,
+              cinemaObjectId: cinema ? cinema._id : null,
+              category: ele.Film_strContent,
+              name: ele.Film_strTitle,
+              filmCode: ele.Film_strCode,
+              censorRating: ele.Film_strCensor,
+              filmContent: ele.Film_strContent,
+              description: ele.Film_strDescription,
+              shortName: ele.Film_strShortName,
+              signText: ele.Film_strSignText,
+              filmSignSequence: ele.Film_bytSignSequence,
+              filmCategoryCode: ele.FilmCat_strCode,
+              filmCategoryShortName: ele.FilmCat_strShortName,
+              children: ele.Film_strChildren,
+              duration: ele.Film_intDuration,
+              filmStatus: ele.Film_strStatus,
+              filmUpcomingFlag: ele.Film_strUpcomingFlag,
+              filmFeatureFlag: ele.Film_strFeatureFlag,
+              filmNowShowingFlag: ele.Film_strNowShowingFlag,
+              filmOpeningDate: openingDate,
+              filmDescriptionLong: ele.Film_strDescriptionLong,
+              status: 1,
+              languages,
+              cast: castMembersString,
+              isActive: true,
+            },
+            null,
+            mappedTemplate
+          );
 
           bulkOps.push({
             insertOne: { document: newMovieData }

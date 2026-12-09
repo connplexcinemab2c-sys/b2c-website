@@ -11,6 +11,11 @@ import SeatFilter from "../models/SessionAreaCount.js";
 import moment from "moment-timezone";
 import http from "http";
 import { createVistaLog } from "./CommanService.js";
+import {
+  applyInheritedMovieMetadata,
+  buildMappedMovieTemplateMap,
+  getFilmSuffix,
+} from "../utils/movieMetadataSync.js";
 
 const config = {
   method: "get",
@@ -42,6 +47,9 @@ export const movieData = async () => {
       const resArray = response.data.data.Fillmlist;
       const demoResult = [];
       let newlyAddedCount = 0;
+      const templateMap = await buildMappedMovieTemplateMap(
+        resArray.map((m) => m.Film_strCode)
+      );
       
       const existingMovies = await Movie.find({ status: 1 });
       for (let i = 0; i < existingMovies.length; i++) {
@@ -86,68 +94,80 @@ export const movieData = async () => {
           exist.isCategoryEdit = true;
         }
 
+        const mappedTemplate = templateMap.get(getFilmSuffix(ele.Film_strCode));
+
         if (exist) {
+          const updateFields = applyInheritedMovieMetadata(
+            {
+              cinemaId: cinemaId,
+              cinemaObjectId: cinema ? cinema._id : null,
+              name: ele.Film_strTitle,
+              [!exist.isDurationEdit ? "category" : ""]: ele.Film_strContent,
+              filmCode: ele.Film_strCode,
+              censorRating: ele.Film_strCensor,
+              filmContent: ele.Film_strContent,
+              description: ele.Film_strDescription,
+              shortName: ele.Film_strShortName,
+              signText: ele.Film_strSignText,
+              filmSignSequence: ele.Film_bytSignSequence,
+              filmCategoryCode: ele.FilmCat_strCode,
+              filmCategoryShortName: ele.FilmCat_strShortName,
+              children: ele.Film_strChildren,
+              [!exist.isDurationEdit ? "duration" : ""]: ele.Film_intDuration,
+              filmStatus: ele.Film_strStatus,
+              filmUpcomingFlag: ele.Film_strUpcomingFlag,
+              filmFeatureFlag: ele.Film_strFeatureFlag,
+              filmNowShowingFlag: ele.Film_strNowShowingFlag,
+              filmOpeningDate: new Date(
+                parseInt(openingDate.match(/\d+/)[0], 10)
+              ),
+              filmDescriptionLong: ele.Film_strDescriptionLong,
+              status: 1,
+              cast: castMembersString,
+            },
+            exist,
+            mappedTemplate
+          );
           await Movie.findByIdAndUpdate(
             { _id: exist._id },
             {
-              $set: {
-                cinemaId: cinemaId,
-                cinemaObjectId: cinema ? cinema._id : null,
-                name: ele.Film_strTitle,
-                [!exist.isDurationEdit ? "category" : ""]: ele.Film_strContent,
-                filmCode: ele.Film_strCode,
-                censorRating: ele.Film_strCensor,
-                filmContent: ele.Film_strContent,
-                description: ele.Film_strDescription,
-                shortName: ele.Film_strShortName,
-                signText: ele.Film_strSignText,
-                filmSignSequence: ele.Film_bytSignSequence,
-                filmCategoryCode: ele.FilmCat_strCode,
-                filmCategoryShortName: ele.FilmCat_strShortName,
-                children: ele.Film_strChildren,
-                [!exist.isDurationEdit ? "duration" : ""]: ele.Film_intDuration,
-                filmStatus: ele.Film_strStatus,
-                filmUpcomingFlag: ele.Film_strUpcomingFlag,
-                filmFeatureFlag: ele.Film_strFeatureFlag,
-                filmNowShowingFlag: ele.Film_strNowShowingFlag,
-                filmOpeningDate: new Date(
-                  parseInt(openingDate.match(/\d+/)[0], 10)
-                ),
-                filmDescriptionLong: ele.Film_strDescriptionLong,
-                status: 1,
-                cast: castMembersString,
-              },
+              $set: updateFields,
             }
           );
         } else {
           newlyAddedCount++;
-          await new Movie({
-            cinemaId: cinemaId,
-            cinemaObjectId: cinema ? cinema._id : null,
-            category: ele.Film_strContent,
-            name: ele.Film_strTitle,
-            filmCode: ele.Film_strCode,
-            censorRating: ele.Film_strCensor,
-            filmContent: ele.Film_strContent,
-            description: ele.Film_strDescription,
-            shortName: ele.Film_strShortName,
-            signText: ele.Film_strSignText,
-            filmSignSequence: ele.Film_bytSignSequence,
-            filmCategoryCode: ele.FilmCat_strCode,
-            filmCategoryShortName: ele.FilmCat_strShortName,
-            children: ele.Film_strChildren,
-            duration: ele.Film_intDuration,
-            filmStatus: ele.Film_strStatus,
-            filmUpcomingFlag: ele.Film_strUpcomingFlag,
-            filmFeatureFlag: ele.Film_strFeatureFlag,
-            filmNowShowingFlag: ele.Film_strNowShowingFlag,
-            filmOpeningDate: new Date(
-              parseInt(openingDate.match(/\d+/)[0], 10)
-            ),
-            filmDescriptionLong: ele.Film_strDescriptionLong,
-            status: 1,
-            cast: castMembersString,
-          }).save();
+          const newMovieData = applyInheritedMovieMetadata(
+            {
+              cinemaId: cinemaId,
+              cinemaObjectId: cinema ? cinema._id : null,
+              category: ele.Film_strContent,
+              name: ele.Film_strTitle,
+              filmCode: ele.Film_strCode,
+              censorRating: ele.Film_strCensor,
+              filmContent: ele.Film_strContent,
+              description: ele.Film_strDescription,
+              shortName: ele.Film_strShortName,
+              signText: ele.Film_strSignText,
+              filmSignSequence: ele.Film_bytSignSequence,
+              filmCategoryCode: ele.FilmCat_strCode,
+              filmCategoryShortName: ele.FilmCat_strShortName,
+              children: ele.Film_strChildren,
+              duration: ele.Film_intDuration,
+              filmStatus: ele.Film_strStatus,
+              filmUpcomingFlag: ele.Film_strUpcomingFlag,
+              filmFeatureFlag: ele.Film_strFeatureFlag,
+              filmNowShowingFlag: ele.Film_strNowShowingFlag,
+              filmOpeningDate: new Date(
+                parseInt(openingDate.match(/\d+/)[0], 10)
+              ),
+              filmDescriptionLong: ele.Film_strDescriptionLong,
+              status: 1,
+              cast: castMembersString,
+            },
+            null,
+            mappedTemplate
+          );
+          await new Movie(newMovieData).save();
         }
       }
       return newlyAddedCount;
