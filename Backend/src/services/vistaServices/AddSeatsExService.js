@@ -405,75 +405,24 @@ export const addSeatsExViaCentralApi = async ({ cinemaId, strTransId, lngSession
 };
 
 /**
- * Service to execute SOAP blnContinueTrans call on a cinema's Vista web service.
+ * Extends Vista's temporary seat hold for a transaction through the central API
+ * (api.asmx/ContinueTrans). Cinema web services reject direct calls from the Backend's IP,
+ * so this must not call the cinema's clsBook.asmx itself.
  *
  * @param {Object} params
  * @param {string} params.cinemaId - The cinema ID (e.g. CN43)
  * @param {string} params.strTransId - Temporary transaction ID
  */
 export const continueTransService = async ({ cinemaId, strTransId }) => {
-  const cinema = await Cinema.findOne({ cinemaId });
-  if (!cinema) {
-    throw new Error(`Cinema with ID ${cinemaId} not found`);
-  }
-
-  const url = cinema.cinemaWebServiceUrl || cinema.cinemaWebServiceUrl2;
-  if (!url) {
-    throw new Error(`Cinema web service URL not configured for ${cinemaId}`);
-  }
-
-  const licenseString = getCinemaLicenseString(cinema, cinemaId);
-
-  const soapEnvelope = `<?xml version="1.0" encoding="utf-8"?>
-<soap:Envelope xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/">
-  <soap:Body>
-    <objExecute xmlns="http://www.bigtree.co.in">
-      <strCommand>ContinueTrans</strCommand>
-      <strParam1>${strTransId}</strParam1>
-      <strParam2>${licenseString}</strParam2>
-      <strParam3></strParam3>
-      <strParam4></strParam4>
-      <strParam5></strParam5>
-      <strParam6></strParam6>
-      <strParam7></strParam7>
-      <strParam8></strParam8>
-      <strParam9></strParam9>
-      <strParam10></strParam10>
-      <strParam11></strParam11>
-      <strParam12></strParam12>
-      <strParam13></strParam13>
-      <strParam14></strParam14>
-      <strParam15></strParam15>
-    </objExecute>
-  </soap:Body>
-</soap:Envelope>`;
-
-  console.log(`Sending ContinueTrans SOAP request to: ${url} for transId: ${strTransId}`);
-  const response = await axios.post(url, soapEnvelope, {
-    headers: {
-      "Content-Type": "text/xml; charset=utf-8",
-      SOAPAction: "http://www.bigtree.co.in/objExecute",
-    },
+  const response = await axios.get(centralApiUrl("ContinueTrans"), {
+    params: { strCinemaId: cinemaId, strTransId },
     timeout: 30000,
   });
-
-  const parsed = await parseStringPromise(response.data, {
-    tagNameProcessors: [stripPrefix],
-  });
-
-  const body = parsed.Envelope.Body[0];
-  const objExecuteResponse = body.objExecuteResponse[0];
-  const objExecuteResult = objExecuteResponse.objExecuteResult[0];
-
-  const blnSuccess = objExecuteResult.blnSuccess[0] === "true";
-  const intException = parseInt(objExecuteResult.intException[0] || "0", 10);
-  const strException = objExecuteResult.strException[0] || "";
-
-  return {
-    success: blnSuccess,
-    intException,
-    strException,
-  };
+  const body = response.data;
+  if (String(body?.Status) === "1") {
+    return { success: true, intException: 0, strException: "" };
+  }
+  return { success: false, ...readCentralFailure(body) };
 };
 
 /**
