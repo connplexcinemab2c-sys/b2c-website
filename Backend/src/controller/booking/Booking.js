@@ -25,7 +25,7 @@ import {
   addSeatsExService,
   updateOrderService,
   continueTransService,
-  addSeatsExViaCinema,
+  addSeatsExViaCentralApi,
   isVistaUpdateOrderEnabled,
 } from "../../services/vistaServices/AddSeatsExService.js";
 
@@ -373,7 +373,7 @@ export const addSeats = async (req, res) => {
       let exResult = null;
       if (isVistaUpdateOrderEnabled(cinemaId)) {
         try {
-          exResult = await addSeatsExViaCinema({
+          exResult = await addSeatsExViaCentralApi({
             cinemaId,
             strTransId,
             lngSessionId: strSessId,

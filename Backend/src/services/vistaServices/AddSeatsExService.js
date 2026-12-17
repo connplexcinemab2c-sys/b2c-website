@@ -1,5 +1,5 @@
 import axios from "axios";
-import { parseStringPromise, Builder } from "xml2js";
+import { parseStringPromise } from "xml2js";
 import Cinema from "../../models/Cinema.js";
 
 // Helper to strip namespace prefix from XML tags
@@ -222,73 +222,6 @@ const escapeXmlText = (value) =>
     .replace(/>/g, "&gt;");
 
 /**
- * Executes one objExecute command on a cinema's Vista web service.
- * Tries the relay first (cinema servers whitelist the relay IP) and goes direct only
- * when the relay itself is unreachable. A Vista-level failure is returned, never retried.
- *
- * @param {Object} cinema - Cinema document
- * @param {string} cmdName - objExecute command, e.g. "UpdateOrder"
- * @param {string[]} params - strParam1..strParamN values (XML values are sent as CDATA)
- */
-export const executeCinemaCommand = async (cinema, cmdName, params = []) => {
-  const targetUrl = cinema.cinemaWebServiceUrl || cinema.cinemaWebServiceUrl2;
-  if (!targetUrl) {
-    throw new Error(`Cinema web service URL not configured for ${cinema.cinemaId}`);
-  }
-  const relayUrl = process.env.VISTA_RELAY_URL || "http://14.194.50.141/relay.ashx";
-
-  const paramXml = Array.from({ length: 15 }, (_, i) => {
-    const raw = params[i] === undefined || params[i] === null ? "" : String(params[i]);
-    const value = raw.trim().startsWith("<") ? `<![CDATA[${raw}]]>` : escapeXmlText(raw);
-    return `      <strParam${i + 1}>${value}</strParam${i + 1}>`;
-  }).join("\n");
-
-  const soapEnvelope = `<?xml version="1.0" encoding="utf-8"?>
-<soap:Envelope xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/">
-  <soap:Body>
-    <objExecute xmlns="http://www.bigtree.co.in">
-      <strCommand>${cmdName}</strCommand>
-${paramXml}
-    </objExecute>
-  </soap:Body>
-</soap:Envelope>`;
-
-  const post = (url) =>
-    axios.post(url, soapEnvelope, {
-      headers: {
-        "Content-Type": "text/xml; charset=utf-8",
-        SOAPAction: "http://www.bigtree.co.in/objExecute",
-      },
-      timeout: 30000,
-    });
-
-  let response;
-  if (relayUrl) {
-    try {
-      response = await post(`${relayUrl}?target=${encodeURIComponent(targetUrl)}`);
-    } catch (relayErr) {
-      // Only a transport failure reaches here; the command never ran, so going direct is safe.
-      if (relayErr.response) throw relayErr;
-      console.warn(`[Vista ${cmdName}] Relay unreachable (${relayErr.message}), trying direct...`);
-      response = await post(targetUrl);
-    }
-  } else {
-    response = await post(targetUrl);
-  }
-
-  const parsed = await parseStringPromise(response.data, { tagNameProcessors: [stripPrefix] });
-  const result = parsed.Envelope.Body[0].objExecuteResponse[0].objExecuteResult[0];
-
-  const strData = result.strData ? result.strData[0] : "";
-  return {
-    success: result.blnSuccess?.[0] === "true",
-    intException: parseInt(result.intException?.[0] || "0", 10),
-    strException: result.strException?.[0] || "",
-    strData: typeof strData === "string" ? strData : "",
-  };
-};
-
-/**
  * Extracts the order lines Vista needs for UpdateOrder from strOrderData XML.
  * @returns {Promise<Array<{ id: string, quantity: number, code: string }>>}
  */
@@ -343,141 +276,109 @@ export const buildUpdateOrderXml = (orderTickets, ticketsTotalPaise) => {
   };
 };
 
+const centralApiUrl = (method) => `${process.env.VISTA_URL}/api.asmx/${method}`;
+
+// The central API (api.asmx) answers { Status: "1"|"0", msg, data }. On failure of the
+// AddSeatsEx / UpdateOrder methods, data is { intException, strException }.
+const readCentralFailure = (body) => ({
+  intException: Number(body?.data?.intException ?? 0) || 0,
+  strException: String(body?.data?.strException ?? body?.data ?? body?.msg ?? "unknown error"),
+});
+
 /**
- * Service to execute SOAP UpdateOrder call on a cinema's Vista web service.
- * Signature at the cinema: udsUpdateOrder(String strTransId, String strOrderData, String strLicense)
+ * True when the central API does not have the method yet (old api.asmx deployed). ASMX then
+ * answers HTTP 500 "Unknown web method" or a 404, before anything reaches Vista.
+ */
+const isMissingCentralMethod = (err) => {
+  const status = err?.response?.status;
+  const body = typeof err?.response?.data === "string" ? err.response.data : "";
+  return status === 404 || (status === 500 && /unknown web method|not valid/i.test(body));
+};
+
+/**
+ * Changes ticket prices on an open Vista transaction through the central API's UpdateOrder
+ * (VistaRemote blnUpdateOrder). Takes the UpdateOrder XML built by buildUpdateOrderXml and
+ * sends its lines as "Id:PriceEach|Id:PriceEach": the central API rebuilds the XML, because
+ * ASP.NET request validation rejects '<' in query strings.
  *
  * @param {Object} params
  * @param {string} params.cinemaId - The cinema ID (e.g. CN43)
  * @param {string} params.strTransId - Temporary transaction ID
  * @param {string} params.strOrderXml - <OrderData><Tickets><Ticket><Id/><PriceEach/></Ticket>...</Tickets></OrderData>
+ * @returns {Promise<{ success: boolean, intException: number, strException: string }>}
  */
 export const updateOrderService = async ({ cinemaId, strTransId, strOrderXml }) => {
-  const cinema = await Cinema.findOne({ cinemaId });
-  if (!cinema) {
-    throw new Error(`Cinema with ID ${cinemaId} not found`);
-  }
-  const licenseString = getCinemaLicenseString(cinema, cinemaId);
-  console.log(`[updateOrderService] UpdateOrder for transId ${strTransId}: ${strOrderXml}`);
-  return executeCinemaCommand(cinema, "UpdateOrder", [strTransId, strOrderXml, licenseString]);
-};
-
-const INVALID_COMMAND_CODES = new Set([1, -45]);
-const isInvalidCommand = (res) =>
-  INVALID_COMMAND_CODES.has(res?.intException) || /invalid command/i.test(res?.strException || "");
-
-// bgProperty names (upper case on the wire) -> the keys the central AddSeats API uses.
-const BG_PROPERTY_KEYS = Object.fromEntries(
-  [
-    "intMaxAvail", "intSeatsAvail", "curTicketsTotal", "curTicketsTax", "curFoodTotal", "curFoodTax",
-    "curBookingFee", "curBookingFeeTax", "curTotal", "curTotalTax",
-    "curTicketsTax1", "curTicketsTax2", "curTicketsTax3", "curTicketsTax4",
-    "curFoodTax1", "curFoodTax2", "curFoodTax3", "curFoodTax4",
-    "strSeatDataEx", "strSeatInfo", "intBookId", "lngAuditNumber", "strBookId", "strOrderData",
-  ].map((k) => [k.toUpperCase(), k])
-);
-
-/**
- * Parses the strData returned by AddSeatsEx into the same property shape the central
- * AddSeats API returns (curTotal, curTicketsTotal, intBookId, ...) plus strOrderData.
- */
-const parseAddSeatsExData = async (strData) => {
-  const properties = {};
-  if (!strData) return properties;
-
-  const parsed = await parseStringPromise(strData, { tagNameProcessors: [stripPrefix] });
-  const rootKey = Object.keys(parsed)[0];
-  const root = parsed[rootKey];
-
-  // Cinema services answer as <bgData><bgProperty Name="CURTOTAL" Type="Single" Value="250"/>...
-  if (/^bgdata$/i.test(rootKey)) {
-    for (const prop of root?.bgProperty || []) {
-      const name = String(prop?.$?.Name || "").trim();
-      if (!name) continue;
-      const key = BG_PROPERTY_KEYS[name.toUpperCase()] || name;
-      // Kept as strings, like the central AddSeats API returns them.
-      properties[key] = String(prop.$.Value ?? "");
-    }
-    return properties;
+  const parsed = await parseStringPromise(strOrderXml, { tagNameProcessors: [stripPrefix] });
+  const tickets = parsed?.OrderData?.Tickets?.[0]?.Ticket || [];
+  const strTicketPrices = tickets
+    .map((t) => `${String(t.Id?.[0] ?? "").trim()}:${String(t.PriceEach?.[0] ?? "").trim()}`)
+    .join("|");
+  if (!strTicketPrices) {
+    return { success: false, intException: -1, strException: "UpdateOrder XML has no ticket lines" };
   }
 
-  if (/^orderdata$/i.test(rootKey)) {
-    // strData is the order XML itself
-    properties.strOrderData = strData;
-    return properties;
-  }
+  console.log(`[updateOrderService] UpdateOrder for transId ${strTransId}: ${strTicketPrices}`);
+  const response = await axios.get(centralApiUrl("UpdateOrder"), {
+    params: { strCinemaId: cinemaId, strTransId, strTicketPrices },
+    timeout: 30000,
+  });
 
-  for (const key of Object.keys(root || {})) {
-    if (key === "$") continue;
-    const val = Array.isArray(root[key]) ? root[key][0] : root[key];
-    if (/^strorderdata$/i.test(key)) {
-      // Either an escaped XML string or a nested OrderData element
-      properties.strOrderData =
-        typeof val === "string"
-          ? val
-          : new Builder({ headless: true, rootName: "OrderData" }).buildObject(val?.OrderData?.[0] || val);
-    } else if (/^orderdata$/i.test(key) && typeof val === "object") {
-      properties.strOrderData = new Builder({ headless: true, rootName: "OrderData" }).buildObject(val);
-    } else {
-      properties[key] = typeof val === "object" && val !== null && "_" in val ? val._ : val;
-    }
+  if (String(response.data?.Status) === "1") {
+    return { success: true, intException: 0, strException: "" };
   }
-  return properties;
+  return { success: false, ...readCentralFailure(response.data) };
 };
 
 /**
- * Adds seats directly on the cinema with blnOrderXml=true (the web-service equivalent of
- * blnAddSeatsEx) so the order carries the strOrderData (real ticket line Ids) that
- * UpdateOrder needs for discounts.
+ * Adds seats through the central API's AddSeatsEx (VistaRemote blnAddSeatsEx). Same result
+ * as the central AddSeats, plus strOrderData: the ticket line Ids that UpdateOrder needs to
+ * push coupon prices to Vista.
  *
  * Returns { success, properties, orderTickets } on success. On failure returns
  * { success: false, seatsMayBeHeld, ... } — seatsMayBeHeld tells the caller whether the
  * transaction must be cancelled before anything else is tried on it.
  */
-export const addSeatsExViaCinema = async ({ cinemaId, strTransId, lngSessionId, ticketTypeCode, quantity }) => {
-  const cinema = await Cinema.findOne({ cinemaId });
-  if (!cinema) {
-    throw new Error(`Cinema with ID ${cinemaId} not found`);
+export const addSeatsExViaCentralApi = async ({ cinemaId, strTransId, lngSessionId, ticketTypeCode, quantity }) => {
+  let response;
+  try {
+    response = await axios.get(centralApiUrl("AddSeatsEx"), {
+      params: { CinemaId: cinemaId, strTransId, strSessId: lngSessionId, strType: ticketTypeCode, intQty: quantity },
+      timeout: 30000,
+    });
+  } catch (err) {
+    if (isMissingCentralMethod(err)) {
+      // Nothing reached Vista: the caller can use the standard AddSeats on this transaction.
+      return {
+        success: false,
+        seatsMayBeHeld: false,
+        strException: "Central API has no AddSeatsEx method (deploy the updated api.asmx)",
+      };
+    }
+    throw err;
   }
-  const licenseString = getCinemaLicenseString(cinema, cinemaId);
 
-  // Signature reported by the cinema service itself:
-  //   udsAddSeats(strTransId, intSessId, strTypeCode, intQty, strUserSelectedSeating,
-  //               strLicense, blnIsPaid, blnOrderXml, blnVariablePrice, strAmount)
-  // This is how the cinema runs blnAddSeatsEx: with blnOrderXml=true, strTypeCode carries the
-  // order XML from the Remote API doc instead of a bare ticket-type code, and Vista then sets
-  // strOrderData (the ticket line Ids UpdateOrder needs). A bare code gives a plain AddSeats.
-  const orderXml =
-    `<Order><Tickets><Ticket><TicketTypeCode>${escapeXmlText(ticketTypeCode)}</TicketTypeCode>` +
-    `<Quantity>${Number(quantity) || 1}</Quantity><Price>-1</Price></Ticket></Tickets></Order>`;
-  const params = [strTransId, lngSessionId, orderXml, quantity, "false", licenseString, "false", "true", "false", ""];
-  const res = await executeCinemaCommand(cinema, "AddSeats", params);
-  console.log(`[addSeatsExViaCinema] AddSeats(orderXml) for transId ${strTransId}:`, {
-    success: res.success,
-    intException: res.intException,
-    strException: res.strException?.slice(0, 300),
-    strData: res.strData?.slice(0, 500),
+  const body = response.data || {};
+  console.log(`[addSeatsExViaCentralApi] AddSeatsEx for transId ${strTransId}:`, {
+    Status: body.Status,
+    msg: body.msg,
+    strOrderData: typeof body.data?.strOrderData === "string" ? body.data.strOrderData.slice(0, 500) : undefined,
   });
 
-  if (!res.success) {
+  if (String(body.Status) !== "1") {
+    const failure = readCentralFailure(body);
     return {
       success: false,
-      // Only an unknown command is guaranteed to have done nothing in Vista; the central
-      // AddSeats may then be tried on the same transaction. For anything else the caller
-      // must cancel the transaction (Vista may still be processing it).
-      seatsMayBeHeld: !isInvalidCommand(res),
-      intException: res.intException,
-      strException: res.strException,
-      rawData: res.strData?.slice(0, 2000),
+      // Error 1 is "invalid command": the cinema's Vista does not support AddSeatsEx, so
+      // nothing was held and the standard AddSeats can be used. For anything else the
+      // caller must cancel the transaction (Vista may have held seats).
+      seatsMayBeHeld: failure.intException !== 1,
+      ...failure,
+      rawData: JSON.stringify(body).slice(0, 2000),
     };
   }
 
-  let properties = {};
-  try {
-    properties = await parseAddSeatsExData(res.strData);
-  } catch (err) {
-    console.warn("[addSeatsExViaCinema] Could not parse strData:", err.message);
-  }
+  // Same property shape the central AddSeats returns (curTotal, curTicketsTotal, intBookId, ...).
+  const { colA, ...properties } = body.data || {};
   const orderTickets = await parseOrderTickets(properties.strOrderData);
   const hasTotals = properties.curTicketsTotal !== undefined || properties.curTotal !== undefined;
 
@@ -485,8 +386,8 @@ export const addSeatsExViaCinema = async ({ cinemaId, strTransId, lngSessionId, 
     return {
       success: false,
       seatsMayBeHeld: true,
-      strException: `AddSeats(orderXml) succeeded but response was missing ${!hasTotals ? "totals" : "ticket order lines"}`,
-      rawData: res.strData?.slice(0, 2000),
+      strException: `AddSeatsEx succeeded but response was missing ${!hasTotals ? "totals" : "ticket order lines"}`,
+      rawData: JSON.stringify(body).slice(0, 2000),
     };
   }
 
