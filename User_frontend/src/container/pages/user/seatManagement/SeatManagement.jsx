@@ -151,7 +151,6 @@ function SeatManagement() {
     };
   }, []);
   useEffect(() => {
-    console.log(location?.state, "6777");
     if (location.state?.cId && location.state?.c_Id) {
       if (selectedSessionId) {
         setSelectedPrice(0);
@@ -165,7 +164,16 @@ function SeatManagement() {
         setConvenienceFees(0);
         setSelectedSeatAreaPrice(0);
         setIsLoading(true);
-        getSeatLayout();
+        const activePGroupCode =
+          pGroupCode ||
+          showTimingsData?.find(
+            (s) => String(s.sessionId) === String(selectedSessionId)
+          )?.pGroupCode ||
+          location.state?.pGroupCode;
+        // Wait for getShowTimingsByCinemaAndMovie() if pGroupCode is not known yet
+        if (activePGroupCode) {
+          getSeatLayout(activePGroupCode, selectedSessionId);
+        }
       }
     } else {
       navigate({
@@ -181,6 +189,7 @@ function SeatManagement() {
   }, [selectedSessionId]);
   const getShowTimingsByCinemaAndMovie = () => {
     dispatch(PagesIndex.showLoader());
+    setSeatLayoutError("");
     const urlEncoded = new URLSearchParams();
     urlEncoded.append(
       "id",
@@ -191,6 +200,12 @@ function SeatManagement() {
       urlEncoded
     )
       .then((res) => {
+        if (!res || !Array.isArray(res.data) || res.data.length === 0) {
+          setSeatLayout([]);
+          setSeatLayoutError("Show timings are unavailable for this selection. Please tap Retry or pick another showtime.");
+          setIsLoading(false);
+          return;
+        }
         const shows = [];
         res.data.map((item) => {
           const objData = {
@@ -208,8 +223,8 @@ function SeatManagement() {
           return false;
         });
         setShowTimingsData(shows);
-        setMovieData(res.movie);
-        setCinemaData(res.cinema);
+        setMovieData(res.movie || {});
+        setCinemaData(res.cinema || {});
         const selectedShow =
           (location.state?.sessionId &&
             res.data.find(
@@ -224,38 +239,50 @@ function SeatManagement() {
           res.data[0];
 
         const matchedSessionId = selectedShow?.sessionId || location.state?.sessionId;
-        const matchedPGroupCode = selectedShow?.pGroupCode;
+        const matchedPGroupCode = selectedShow?.pGroupCode || location.state?.pGroupCode;
         const matchedShowId = selectedShow?._id || location.state?.showId;
 
         setSelectedSessionId(matchedSessionId);
-        setPGroupCode(matchedPGroupCode);
+        setPGroupCode(matchedPGroupCode || "");
         setShowId(matchedShowId);
         if (selectedShow?.sessionRealShow) {
           setSelectedShowTiming(
             PagesIndex.formatShowDateTime(selectedShow.sessionRealShow, "hh:mm A")
           );
         }
-        if (matchedPGroupCode) {
-          getSeatLayout(matchedPGroupCode);
+        if (matchedSessionId && matchedPGroupCode) {
+          getSeatLayout(matchedPGroupCode, matchedSessionId);
+        } else {
+          setSeatLayout([]);
+          setSeatLayoutError("Seat pricing is currently unavailable for this show. Please tap Retry.");
+          setIsLoading(false);
         }
       })
-      .catch(() => {});
-    dispatch(PagesIndex.hideLoader());
+      .catch(() => {
+        setSeatLayout([]);
+        setSeatLayoutError("Failed to load show details. Please tap Retry.");
+        setIsLoading(false);
+      })
+      .finally(() => {
+        dispatch(PagesIndex.hideLoader());
+      });
   };
-  const getSeatLayout = (customPGroupCode) => {
+  const getSeatLayout = (customPGroupCode, customSessionId) => {
+    const targetSessionId = customSessionId || selectedSessionId || location.state?.sessionId;
+    if (!targetSessionId || !location.state?.cId) return;
     const reqId = ++seatRequestSeqRef.current;
     setSeatLayoutError("");
     dispatch(PagesIndex.showLoader());
     PagesIndex.apiGetHandler(
       PagesIndex.Api.GET_SEAT_LAYOUT,
-      `${location.state.cId}/${selectedSessionId}`
+      `${location.state.cId}/${targetSessionId}`
     ).then((res) => {
       if (reqId !== seatRequestSeqRef.current) return;
       const rawRows = res?.data?.data;
       if (res?.status === 200 && Array.isArray(rawRows) && rawRows.length > 0) {
         const sortedArray = checkAndSortArray(rawRows);
         if (Array.isArray(sortedArray) && sortedArray.length > 0) {
-          getAreaPriceList(sortedArray, customPGroupCode, reqId);
+          getAreaPriceList(sortedArray, customPGroupCode, reqId, targetSessionId);
         } else {
           const errMsg = "Seat layout is currently unavailable. Please try again.";
           setSeatLayout([]);
@@ -283,16 +310,15 @@ function SeatManagement() {
       setIsLoading(false);
     });
   };
-  const getAreaPriceList = (seatLayout, customPGroupCode, reqId) => {
+  const getAreaPriceList = (seatLayout, customPGroupCode, reqId, targetSessionId) => {
+    const sessId = targetSessionId || selectedSessionId;
     const activePGroupCode =
       customPGroupCode ||
       pGroupCode ||
-      showTimingsData?.find((s) => String(s.sessionId) === String(selectedSessionId))?.pGroupCode ||
+      showTimingsData?.find((s) => String(s.sessionId) === String(sessId))?.pGroupCode ||
       location.state?.pGroupCode;
     if (!activePGroupCode) {
-      setSeatLayout([]);
-      setSeatLayoutError("Seat pricing is still loading or unavailable. Please tap Retry.");
-      setIsLoading(false);
+      // Show timings are still loading; don't flash a premature error
       return;
     }
     PagesIndex.apiGetHandler(
@@ -946,7 +972,11 @@ function SeatManagement() {
               primary
               onClick={() => {
                 setIsLoading(true);
-                getSeatLayout();
+                if (!pGroupCode || !movieData?.name) {
+                  getShowTimingsByCinemaAndMovie();
+                } else {
+                  getSeatLayout(pGroupCode, selectedSessionId);
+                }
               }}
               style={{ marginTop: "12px" }}
             >
