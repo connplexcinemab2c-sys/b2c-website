@@ -88,7 +88,7 @@ export const initBooking = async (req, res) => {
     let config = {
       method: "get",
       maxBodyLength: Infinity,
-      url: `${process.env.VISTA_URL}/api.asmx/InitBooking?strCinemaId=${strCinemaId}`,
+      url: `${(process.env.VISTA_URL || "").trim()}/api.asmx/InitBooking?strCinemaId=${strCinemaId}`,
       headers: {},
       timeout: 15000,
     };
@@ -556,9 +556,9 @@ export const addSeats = async (req, res) => {
       transaction_id: strTransId,
       type: "Booking",
       step: {
-        // logType: "bookingStarted",
-        success: true,
-        message: "Add Seats Successful",
+        success: false,
+        message: "Add Seats Failed",
+        error: error.message,
         timestamp: new Date().toISOString(),
       },
     });
@@ -1244,72 +1244,64 @@ export const moviesDetailsWithshow = async (req, res) => {
 //#region getSeatLayout
 export const getSeatLayout = async (req, res) => {
   try {
-    let { strCinemaId, strSessId } = req.params;
+    const { strCinemaId, strSessId } = req.params;
+    const vistaUrl = (process.env.VISTA_URL || "").trim();
 
-    let config = {
+    const config = {
       method: "get",
       maxBodyLength: Infinity,
-      url: `${process.env.VISTA_URL}/api.asmx/GetSeatLayout?strCinemaId=${strCinemaId}&strTransId=&strSessId=${strSessId}`,
+      url: `${vistaUrl}/api.asmx/GetSeatLayout?strCinemaId=${encodeURIComponent(strCinemaId)}&strTransId=&strSessId=${encodeURIComponent(strSessId)}`,
       headers: {},
-      timeout: 15000,
+      timeout: 12000,
     };
 
-    // const vistaLogRequest = {
-    //   ...config,
-    //   queryParameters: {
-    //     strCinemaId: strCinemaId,
-    //     strTransId: "",
-    //     strSessId: strSessId
-    //   },
-    // };
+    const MAX_ATTEMPTS = 2;
+    let lastData = null;
+    let lastError = null;
 
-    axios
-      .request(config)
-      .then((response) => {
-        // let vistaLogStatus = response.data.Status == 1 ? "Success" : "Failed";
-
-        //   createVistaLog(
-        //     null,
-        //     null,
-        //     "Ticket",
-        //     "GetSeatLayout",
-        //     vistaLogRequest,
-        //     response.data,
-        //     vistaLogStatus
-        //   );
-
-        if (response.data.data.length !== 0) {
+    for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+      try {
+        const response = await axios.request(config);
+        lastData = response?.data;
+        const rows = Array.isArray(lastData?.data) ? lastData.data : [];
+        if (rows.length > 0) {
           return res.status(200).json({
             status: StatusCodes.OK,
             message: ResponseMessage.SEAT_LAYOUT,
-            data: response.data,
-          });
-        } else {
-          const rawErr = response.data?.data || response.data?.msg || "Failed to fetch seat layout";
-          const errMsg = typeof rawErr === "string" ? rawErr : JSON.stringify(rawErr);
-          return res.status(400).json({
-            status: StatusCodes.BAD_REQUEST,
-            message: errMsg,
-            data: response.data,
+            data: lastData,
           });
         }
-      })
-      .catch((error) => {
-        // createVistaLog(
-        //   null,
-        //   null,
-        //   "Ticket",
-        //   "GetSeatLayout",
-        //   vistaLogRequest,
-        //   error.response.data,
-        //   "Failed"
-        // );
-        return res.status(400).json({
-          status: StatusCodes.BAD_REQUEST,
-          message: error.code === "ECONNABORTED" ? "Cinema ticketing server timed out while loading seat layout. Please try again." : (error.message || ResponseMessage.BAD_REQUEST),
-          data: error.message,
-        });
+        if (attempt < MAX_ATTEMPTS) {
+          await new Promise((r) => setTimeout(r, 500));
+        }
+      } catch (err) {
+        lastError = err;
+        if (attempt < MAX_ATTEMPTS) {
+          await new Promise((r) => setTimeout(r, 500));
+        }
+      }
+    }
+
+    if (lastError && !lastData) {
+      return res.status(400).json({
+        status: StatusCodes.BAD_REQUEST,
+        message:
+          lastError.code === "ECONNABORTED"
+            ? "Cinema ticketing server timed out while loading seat layout. Please try again."
+            : "Unable to reach cinema server to load seats. Please try again.",
+        data: lastError.message,
       });
+    }
+
+    const rawErr =
+      (typeof lastData?.data === "string" && lastData.data.trim()) ||
+      (typeof lastData?.msg === "string" && lastData.msg !== "Success" && lastData.msg.trim()) ||
+      "Seat layout is currently unavailable for this show. Please try again or pick another showtime.";
+    return res.status(400).json({
+      status: StatusCodes.BAD_REQUEST,
+      message: rawErr,
+      data: lastData,
+    });
   } catch (error) {
     return handleErrorResponse(res, error);
   }
@@ -1346,7 +1338,7 @@ export const showTimeByCinemaIdAndMovie = async (req, res) => {
     }
 
     let showTimings = [];
-    if (cinema.displayName && cinema.poster) {
+    if (cinema?.displayName && cinema?.poster) {
       showTimings = await Show.aggregate([
         {
           $match: {

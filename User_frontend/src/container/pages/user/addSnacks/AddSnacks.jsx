@@ -52,21 +52,27 @@ function AddSnacks() {
   const movieId = new URLSearchParams(location.search).get("mId");
   const regionId = new URLSearchParams(location.search).get("rId");
   const bookingSessionId = new URLSearchParams(location.search).get("sId");
-  if (!bookingSessionId) {
-    // PagesIndex.toast.error("Something went wrong!");
-    return navigate({
-      pathname: "/seat-management",
-      search: PagesIndex.createSearchParams(appendUtmToParams({ mId: movieId, rId: regionId })).toString(),
-    }, {
-      state: {
-        cId: stateData?.cinemaData?.cinemaData?.cinemaId,
-        c_Id: stateData?.cinemaData?.cinemaData?._id,
-        show_Time: stateData?.cinemaData?.selectedShowTiming,
-        showDate: stateData?.cinemaData?.showDate,
-      },
-      replace: true,
-    });
-  }
+  useEffect(() => {
+    if (!bookingSessionId) {
+      navigate(
+        {
+          pathname: "/seat-management",
+          search: PagesIndex.createSearchParams(
+            appendUtmToParams({ mId: movieId, rId: regionId })
+          ).toString(),
+        },
+        {
+          state: {
+            cId: stateData?.cinemaData?.cinemaData?.cinemaId,
+            c_Id: stateData?.cinemaData?.cinemaData?._id,
+            show_Time: stateData?.cinemaData?.selectedShowTiming,
+            showDate: stateData?.cinemaData?.showDate,
+          },
+          replace: true,
+        }
+      );
+    }
+  }, [bookingSessionId]);
   const cinemaId = stateData?.cinemaData?.cinemaData?._id;
   // states
   const [value, setValue] = useState(0);
@@ -141,7 +147,7 @@ function AddSnacks() {
     window.addEventListener("load", pageOpened, false);
 
     return () => {
-      window.addEventListener("load", pageOpened, false);
+      window.removeEventListener("load", pageOpened, false);
     };
   }, []);
 

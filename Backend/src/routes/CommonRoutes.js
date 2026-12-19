@@ -127,7 +127,11 @@ commonRouter.get(
 commonRouter.get("/seat-filter", dataSync.filterSeat);
 commonRouter.get("/near-by-region/:lat/:long", region.calculateRegionDistance);
 //#endregion
-commonRouter.get("/get-cinema", getCinemas);
+commonRouter.get(
+  "/get-cinema",
+  cacheMiddleware((req) => `cinema_list_${req.query.regionId || "all"}`),
+  getCinemas
+);
 
 //#region Vista Direct API (No DB operations)
 commonRouter.get("/vista-direct/movies", vistaDirect.getVistaMoviesByCinema);

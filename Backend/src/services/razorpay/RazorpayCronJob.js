@@ -24,19 +24,26 @@ import { executeVistaCommitWithDiscountFallback } from "../vistaServices/VistaPa
 //        request may still be in flight
 //   MAX: don't touch older ones — Razorpay session is definitely expired
 // ─────────────────────────────────────────────────────────────────────────────
-const MIN_AGE_MINUTES = 5;
+const MIN_AGE_MINUTES = 1.5;
+const ABANDON_AGE_MINUTES = 5;
 const MAX_AGE_MINUTES = 20;
+
+let _cronRunning = false;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Main entry — called by the CronJob in server.js
 // Runs both subscription and ticket recovery concurrently.
 // ─────────────────────────────────────────────────────────────────────────────
 export const razorpayRecoverPendingPayments = async () => {
+  if (_cronRunning) return;
+  _cronRunning = true;
   console.log("[RazorpayCron] Starting pending payment recovery...");
   try {
     await Promise.all([_recoverSubscriptions(), _recoverTickets()]);
   } catch (error) {
     console.error("[RazorpayCron] Fatal error:", error);
+  } finally {
+    _cronRunning = false;
   }
   console.log("[RazorpayCron] Done.");
 };
@@ -129,6 +136,8 @@ const _processStuckSubscription = async (txn) => {
     await _activateSubscription(txn, order.notes || {}, captured);
 
   } else if (order.status === "attempted") {
+    const ageMinutes = moment().diff(moment(txn.createdAt), "minutes", true);
+    if (ageMinutes < ABANDON_AGE_MINUTES) return;
     const fresh = await SubscriptionTransaction.findOne({ initTransId: transId });
     if (!fresh || [1, 2, 5].includes(fresh.status)) return;
 
@@ -188,6 +197,8 @@ const _processStuckTicket = async (txn) => {
     await _commitTicketBooking(txn, order.notes || {}, captured);
 
   } else if (order.status === "attempted") {
+    const ageMinutes = moment().diff(moment(txn.createdAt), "minutes", true);
+    if (ageMinutes < ABANDON_AGE_MINUTES) return;
     const fresh = await Transaction.findOne({ initTransId: transId }).sort({ createdAt: -1 });
     if (!fresh || [1, 2, 3, 4, 5].includes(fresh.status) || fresh.commitStatus === true) return;
 
@@ -300,6 +311,25 @@ const _commitTicketBooking = async (txn, notes, payment) => {
     cron_recovered: true,
   };
 
+  // Atomic concurrency guard: don't race against frontend paymentResponse or webhook commit
+  const lockAcquired = await Transaction.findOneAndUpdate(
+    {
+      initTransId: transId,
+      status: { $nin: [1, 3] },
+      commitStatus: { $ne: true },
+      $or: [
+        { isCommitting: { $ne: true } },
+        { commitLockAcquiredAt: { $lt: new Date(Date.now() - 35000) } },
+      ],
+    },
+    { $set: { isCommitting: true, commitLockAcquiredAt: new Date() } },
+    { new: true }
+  );
+  if (!lockAcquired) {
+    console.log(`[RazorpayCron] Ticket ${transId} already committing/committed — skipping`);
+    return;
+  }
+
   // Mark payment received (status 4)
   await Transaction.findOneAndUpdate(
     { initTransId: transId },
@@ -331,6 +361,7 @@ const _commitTicketBooking = async (txn, notes, payment) => {
         txn.finalBookingCalculation?.finalAmount,
         transId
       ).catch(console.error);
+      await Transaction.updateOne({ initTransId: transId }, { $set: { isCommitting: false } }).catch(() => {});
     } else {
       await _handlePaymentFailedDb(
         transId,
@@ -343,17 +374,23 @@ const _commitTicketBooking = async (txn, notes, payment) => {
 
   if (process.env.VISTA_TICKET_BOOKING !== "true") {
     console.log(`[RazorpayCron] VISTA disabled — ticket ${transId} left at status 4`);
+    await Transaction.updateOne({ initTransId: transId }, { $set: { isCommitting: false } }).catch(() => {});
     return;
   }
 
   await checkAndGrantWelcomeGift(userId);
 
   const user = await User.findById(userId).catch(() => null);
-  if (!user) return;
+  if (!user) {
+    await Transaction.updateOne({ initTransId: transId }, { $set: { isCommitting: false } }).catch(() => {});
+    return;
+  }
 
-  const name = user.lastName ? `${user.firstName} ${user.lastName}` : user.firstName;
+  const name = encodeURIComponent(
+    (user.lastName ? `${user.firstName} ${user.lastName}` : user.firstName || "").trim()
+  );
   const vistaBaseUrl =
-    `${process.env.VISTA_URL_BOOKING_URL}/CommitBookingEx` +
+    `${(process.env.VISTA_URL_BOOKING_URL || "").trim()}/CommitBookingEx` +
     `?strCinemaId=${cinemaId}` +
     `&strTransId=${transId}` +
     `&lngSessId=${sessionId}` +
@@ -390,6 +427,7 @@ const _commitTicketBooking = async (txn, notes, payment) => {
         },
       });
       await _handleBookingSuccess(transId, response, user);
+      await Transaction.updateOne({ initTransId: transId }, { $set: { isCommitting: false } }).catch(() => {});
       console.log(`[RazorpayCron] Ticket ${transId} booked via Vista`);
     } else {
       createLog({
@@ -404,11 +442,13 @@ const _commitTicketBooking = async (txn, notes, payment) => {
         },
       });
       await _handleTicketFailed(transId, razorpayPaymentData, user, userId, response.data);
+      await Transaction.updateOne({ initTransId: transId }, { $set: { isCommitting: false } }).catch(() => {});
       console.log(`[RazorpayCron] Ticket ${transId} Vista commit failed`);
     }
   } catch (error) {
     console.error(`[RazorpayCron] Vista commit error for ${transId}:`, error.message);
     await _handleTicketFailed(transId, razorpayPaymentData, user, userId, error?.response);
+    await Transaction.updateOne({ initTransId: transId }, { $set: { isCommitting: false } }).catch(() => {});
   }
 };
 

@@ -658,10 +658,19 @@ console.log({selectedFood});
           verifyPayload.append("phone", normalizePhoneNumber(userDetails.mobileNumber));
         }
 
-        const verifyRes = await PagesIndex.apiPostHandler(
+        let verifyRes = await PagesIndex.apiPostHandler(
           PagesIndex.Api.RAZORPAY_VERIFY_PAYMENT,
           verifyPayload
         ).catch(() => null);
+
+        // Retry once on transient mobile network blip after returning from UPI app
+        if (!verifyRes) {
+          await new Promise((r) => setTimeout(r, 1200));
+          verifyRes = await PagesIndex.apiPostHandler(
+            PagesIndex.Api.RAZORPAY_VERIFY_PAYMENT,
+            verifyPayload
+          ).catch(() => null);
+        }
         dispatch(PagesIndex.hideLoader());
 
         console.log(verifyRes, ":verifyRes")

@@ -50,7 +50,7 @@ app.use(function (req, res, next) {
 app.get("/api/uploads/:file", async (req, res) => {
   try {
     const rawFile = req.params.file;
-    if (!rawFile || rawFile === "undefined" || rawFile === "null") {
+    if (!rawFile || rawFile === "undefined" || rawFile === "null" || rawFile === "false" || rawFile === "NaN") {
       return res.status(404).send("File not found");
     }
     const fileName = path.basename(rawFile);
@@ -254,7 +254,7 @@ const expireRewardsJob = new CronJob(
 expireRewardsJob.start();
 
 const razorpayRecoveryJob = new CronJob(
-  "*/5 * * * *", // every 5 minutes
+  "* * * * *", // every 1 minute so paid-but-disconnected bookings commit before Vista temp trans expires
   function () {
     razorpayRecoverPendingPayments();
   },

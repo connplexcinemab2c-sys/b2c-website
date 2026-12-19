@@ -15,6 +15,7 @@ import Movie from "../../models/Movies.js";
 import FeeActivityLog from "../../models/FeeActivityLog.js";
 import { deleteS3File } from "../../middleware/ImageUpload.js";
 import VistaLog from "../../models/VistaLog.js";
+import cache from "../../config/NodeCache.config.js";
 
 export const addEditCinema = async (req, res) => {
   try {
@@ -468,10 +469,13 @@ export const getCinemas = async (req, res) => {
           data: [],
         });
       } else {
+        const deduped = deduplicateCinemaDetails(cinemaDetails);
+        const cacheKey = `cinema_list_${req.query.regionId || "all"}`;
+        cache.set(cacheKey, deduped, 300);
         return res.status(200).json({
           status: StatusCodes.OK,
           message: ResponseMessage.CINEMA_FETCHED,
-          data: deduplicateCinemaDetails(cinemaDetails),
+          data: deduped,
         });
       }
     }

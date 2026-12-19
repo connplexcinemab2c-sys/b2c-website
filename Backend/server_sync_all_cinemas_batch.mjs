@@ -128,13 +128,13 @@ async function probeSeatLayoutOnce(cid, sessionId, timeoutMs = SEAT_PROBE_TIMEOU
     const data = res?.data;
     const statusOk = data?.Status == 1 || data?.Status == '1';
     const hasSeats = Array.isArray(data?.data) && data.data.length > 0;
-    // Empty data array with Status=1 ("Success") can happen on sold-out/closed shows; treat connectivity as OK
-    const ok = statusOk && (hasSeats || String(data?.msg || '').toLowerCase() === 'success');
+    // Do NOT trust Status=1 + msg="Success" when data is empty on an open show (>10 avail seats) — catches CN01/CN93 empty-layout bugs!
+    const ok = statusOk && hasSeats;
     return {
       ok,
       skipped: false,
       status: data?.Status,
-      reason: ok ? 'OK' : String(data?.msg || data?.data || 'EMPTY_SEAT_LAYOUT').slice(0, 120),
+      reason: ok ? 'OK' : (hasSeats ? String(data?.msg || `STATUS_${data?.Status}`) : 'EMPTY_SEAT_LAYOUT'),
     };
   } catch (err) {
     return {
@@ -349,9 +349,9 @@ async function main() {
     })
   );
 
-  // Pick one upcoming open show per cinema (prefer shows with most available seats) for live GetSeatLayout probing
+  // Pick one upcoming open show per cinema with >10 available seats (so sold-out shows never cause false positives)
   const openSampleShows = await showsCollection.aggregate([
-    { $match: { isActive: true, deletedStatus: 0, sessionRealShow: { $gte: now }, screenStatus: 'O' } },
+    { $match: { isActive: true, deletedStatus: 0, sessionRealShow: { $gte: now }, screenStatus: 'O', sessionSeatsAvail: { $gt: 10 } } },
     { $sort: { sessionSeatsAvail: -1, sessionRealShow: 1 } },
     { $group: { _id: '$cinemaId', sessionId: { $first: '$sessionId' } } }
   ]).toArray();

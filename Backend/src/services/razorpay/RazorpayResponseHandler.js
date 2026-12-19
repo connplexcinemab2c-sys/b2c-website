@@ -483,21 +483,25 @@ export const paymentResponse = async (req, res) => {
 
       // Auto-refund user immediately if payment was captured
       const shouldRefund = process.env.VISTA_TICKET_REFUND !== "false";
+      let refunded = false;
       if (shouldRefund && razorpay_payment_id) {
         const refundAmt = Number(razorpayPaymentData.amount) || Number(bookingData?.finalBookingCalculation?.finalAmount) || 0;
         if (refundAmt > 0) {
           console.log(`[AutoRefund] Refunding expired session booking ${transId} for ₹${refundAmt}`);
-          await refundRazorpay(razorpay_payment_id, refundAmt, transId).catch(console.error);
+          refunded = Boolean(await refundRazorpay(razorpay_payment_id, refundAmt, transId).catch(console.error));
         }
       }
 
-      // DB → Transaction / SubscriptionTransaction  status: 5 
-      // Log → Transaction.logs  { paymentFailed: Date }
-      await _handlePaymentFailedDb(transId, razorpayPaymentData, userId);
+      // Preserve status:3 (refunded) if auto-refund succeeded; otherwise mark failed (status:5)
+      if (!refunded) {
+        await _handlePaymentFailedDb(transId, razorpayPaymentData, userId);
+      } else {
+        await Transaction.updateOne({ initTransId: transId }, { $set: { isCommitting: false } }).catch(() => {});
+      }
 
       return res.status(StatusCodes.OK).json({
         status: StatusCodes.OK,
-        message: "Booking session expired. Refund initiated.",
+        message: refunded ? "Booking session expired. Refund initiated." : "Booking session expired.",
         redirectUrl: `/transaction-failed?transId=${transId}`,
       });
     }
@@ -570,12 +574,12 @@ export const paymentResponse = async (req, res) => {
     }
 
     // ── 15. Build Vista CommitBookingEx parameters ────────────────────────────
-    const name = user.lastName
-      ? `${user.firstName} ${user.lastName}`
-      : user.firstName;
+    const name = encodeURIComponent(
+      (user.lastName ? `${user.firstName} ${user.lastName}` : user.firstName || "").trim()
+    );
 
     const vistaBaseUrl =
-      `${process.env.VISTA_URL_BOOKING_URL}/CommitBookingEx` +
+      `${(process.env.VISTA_URL_BOOKING_URL || "").trim()}/CommitBookingEx` +
       `?strCinemaId=${cinemaId}` +
       `&strTransId=${transId}` +
       `&lngSessId=${sessionId}` +
@@ -1586,12 +1590,138 @@ export const razorpayWebhook = async (req, res) => {
     const payload = req.body.payload?.payment?.entity;
 
     if (event === "payment.captured" && payload) {
-      const transId = payload.notes?.transId;
+      const notes = payload.notes || {};
+      const transId = notes.transId;
       if (transId) {
         await Transaction.findOneAndUpdate(
           { initTransId: transId },
           { $set: { "paymentResponse.webhook_captured": true } }
         );
+
+        // Immediately trigger background commit so users who close the app after UPI payment
+        // don't wait 5-10 minutes for cron (after Vista's temp reservation expires!).
+        setImmediate(async () => {
+          try {
+            const existing = await Transaction.findOne({ initTransId: transId }).lean();
+            if (!existing || existing.status === 1 || existing.status === 3 || existing.commitStatus === true) return;
+            const userId = notes.userId || String(existing.userId || "");
+            const cinemaId = notes.cinemaId;
+            const sessionId = notes.sessionId;
+            if (!userId || !cinemaId || !sessionId) return;
+
+            const lock = await Transaction.findOneAndUpdate(
+              {
+                initTransId: transId,
+                status: { $nin: [1, 3] },
+                commitStatus: { $ne: true },
+                $or: [
+                  { isCommitting: { $ne: true } },
+                  { commitLockAcquiredAt: { $lt: new Date(Date.now() - 35000) } },
+                ],
+              },
+              { $set: { isCommitting: true, commitLockAcquiredAt: new Date() } },
+              { new: true }
+            );
+            if (!lock) return;
+
+            const user = await User.findById(userId).catch(() => null);
+            if (!user) {
+              await Transaction.updateOne({ initTransId: transId }, { $set: { isCommitting: false } }).catch(() => {});
+              return;
+            }
+
+            const paymentData = {
+              razorpay_payment_id: payload.id,
+              razorpay_order_id: payload.order_id,
+              order_status: "Success",
+              amount: existing.finalBookingCalculation?.finalAmount,
+              method: payload.method,
+              bank: payload.bank,
+              wallet: payload.wallet,
+              vpa: payload.vpa,
+              email: payload.email,
+              contact: payload.contact,
+              fee: payload.fee,
+              tax: payload.tax,
+              webhook_captured: true,
+            };
+
+            await Transaction.updateOne(
+              { initTransId: transId },
+              {
+                $set: { paymentResponse: paymentData, paymentsStatus: true, userId, status: 4 },
+                $push: { logs: { paymentSuccess: new Date() } },
+              }
+            );
+
+            if (process.env.VISTA_TICKET_BOOKING !== "true") {
+              await Transaction.updateOne({ initTransId: transId }, { $set: { isCommitting: false } }).catch(() => {});
+              return;
+            }
+
+            await checkAndGrantWelcomeGift(userId);
+            const name = encodeURIComponent(
+              (user.lastName ? `${user.firstName} ${user.lastName}` : user.firstName || "").trim()
+            );
+            const vistaBaseUrl =
+              `${(process.env.VISTA_URL_BOOKING_URL || "").trim()}/CommitBookingEx` +
+              `?strCinemaId=${cinemaId}` +
+              `&strTransId=${transId}` +
+              `&lngSessId=${sessionId}` +
+              `&Name=${name}` +
+              `&MobileNo=${user.mobileNumber}`;
+
+            const { response, commitError, isAlreadyCommitted } =
+              await executeVistaCommitWithDiscountFallback({
+                callCommit: callVistaCommitWithRetry,
+                baseUrl: vistaBaseUrl,
+                finalBooking: existing.finalBookingCalculation,
+                addSeatData: existing.addSeatData,
+                foodAndBvgResponse: existing.foodAndBvgResponse,
+                vistaOrderUpdated: existing.vistaOrderUpdated === true,
+                retries: 2,
+                delayMs: 1000,
+              });
+
+            if (response?.data?.Status == 1 || isAlreadyCommitted) {
+              createLog({
+                transaction_id: transId,
+                type: "Booking",
+                step: {
+                  success: true,
+                  logType: "vistaBookingResponse",
+                  message: "Ticket Booked Successfully (webhook immediate commit)",
+                  response: response?.data,
+                  timestamp: new Date().toISOString(),
+                },
+              });
+              await _handleBookingSuccess(transId, response || { data: { Status: 1, data: existing.addSeatData } }, user);
+            } else {
+              createLog({
+                transaction_id: transId,
+                type: "Booking",
+                step: {
+                  success: false,
+                  logType: "vistaBookingResponse",
+                  message: "Ticket Booking Failed (webhook commit)",
+                  response: response?.data || commitError?.message,
+                  timestamp: new Date().toISOString(),
+                },
+              });
+              await _handleTicketFailed(
+                transId,
+                paymentData,
+                user,
+                userId,
+                response?.data || commitError?.response?.data || { error: commitError?.message }
+              );
+            }
+            await Transaction.updateOne({ initTransId: transId }, { $set: { isCommitting: false } }).catch(() => {});
+          } catch (whErr) {
+            console.error("[RazorpayWebhook] Background commit error:", whErr?.message);
+            await Transaction.updateOne({ initTransId: transId }, { $set: { isCommitting: false } }).catch(() => {});
+          }
+        });
       }
     }
 

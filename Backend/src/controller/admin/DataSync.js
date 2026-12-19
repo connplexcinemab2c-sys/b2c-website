@@ -354,14 +354,6 @@ export const cinemaSync = async (skip, batchSize, triggerSource = "auto") => {
         //console.log(syncResults);
         // syncAllCron();
         await syncAllCinema(skip, batchSize, triggerSource)
-
-           await Cinema.findOneAndUpdate(
-                { cinemaId: cinema.cinemaId, deletedStatus: 0 },
-                {
-                  lastSync: Date.now(),
-                  lastSyncStatus: true,
-                }
-              );
         console.log("**********SYNC ENDED****************",skip,batchSize);
         cacheHelper.deleteCache("SYNCE_STARED"+skip);
         return syncResults;
@@ -842,6 +834,13 @@ export const syncVistaCinemas = async (req, res) => {
   try {
     let { strCinemaId } = req.params;
     if (strCinemaId) {
+      const config = {
+        method: "get",
+        maxBodyLength: Infinity,
+        url: `${(process.env.VISTA_URL || "").trim()}/api.asmx/DatabaseSync?strCinemaId=${encodeURIComponent(strCinemaId)}`,
+        headers: {},
+        timeout: 30000,
+      };
       axios
         .request(config)
         .then(async (response) => {

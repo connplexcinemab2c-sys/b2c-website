@@ -97,6 +97,8 @@ function SeatManagement() {
   const [convenienceFees, setConvenienceFees] = useState(0);
   const [toggle, setToggle] = useState(false);
   const [isLoading, setIsLoading] = useState(true);
+  const [seatLayoutError, setSeatLayoutError] = useState("");
+  const seatRequestSeqRef = useRef(0);
   const signInOpen = () => {
     setToggle(true);
   };
@@ -191,13 +193,6 @@ function SeatManagement() {
       .then((res) => {
         const shows = [];
         res.data.map((item) => {
-          let startTime = PagesIndex.moment(item?.sessionRealShow).format(
-            "YYYY-MM-DDTHH:mm:ss.SSS[Z]"
-          );
-          let currentTime = PagesIndex.moment().format(
-            "YYYY-MM-DDTHH:mm:ss.SSS[Z]"
-          );
-          let timeisGt = startTime < currentTime;
           const objData = {
             sessionRealShow: item?.sessionRealShow,
             sessionId: item?.sessionId,
@@ -207,7 +202,7 @@ function SeatManagement() {
             _id: item?._id,
             areas: item?.areas || [],
           };
-          if (!timeisGt) {
+          if (PagesIndex.isFutureShow(item?.sessionRealShow)) {
             shows.push(objData);
           }
           return false;
@@ -248,51 +243,94 @@ function SeatManagement() {
     dispatch(PagesIndex.hideLoader());
   };
   const getSeatLayout = (customPGroupCode) => {
+    const reqId = ++seatRequestSeqRef.current;
+    setSeatLayoutError("");
     dispatch(PagesIndex.showLoader());
     PagesIndex.apiGetHandler(
       PagesIndex.Api.GET_SEAT_LAYOUT,
       `${location.state.cId}/${selectedSessionId}`
     ).then((res) => {
-      if (res?.status === 200) {
-        const sortedArray = checkAndSortArray(res?.data?.data);
-        console.log(sortedArray, ":sortedArray");
-
-        getAreaPriceList(sortedArray, customPGroupCode);
+      if (reqId !== seatRequestSeqRef.current) return;
+      const rawRows = res?.data?.data;
+      if (res?.status === 200 && Array.isArray(rawRows) && rawRows.length > 0) {
+        const sortedArray = checkAndSortArray(rawRows);
+        if (Array.isArray(sortedArray) && sortedArray.length > 0) {
+          getAreaPriceList(sortedArray, customPGroupCode, reqId);
+        } else {
+          const errMsg = "Seat layout is currently unavailable. Please try again.";
+          setSeatLayout([]);
+          setSeatLayoutError(errMsg);
+          setIsLoading(false);
+        }
+      } else {
+        const errMsg =
+          (typeof res?.message === "string" && res.message !== "[]" && res.message) ||
+          "Failed to load seat layout. Please try again.";
+        setSeatLayout([]);
+        setSeatLayoutError(errMsg);
+        PagesIndex.toast.error(errMsg);
+        setIsLoading(false);
       }
 
       dispatch(PagesIndex.hideLoader());
-
-      setIsLoading(false);
     }).catch(() => {
+      if (reqId !== seatRequestSeqRef.current) return;
+      const errMsg = "Failed to load seat layout. Please try again.";
+      setSeatLayout([]);
+      setSeatLayoutError(errMsg);
+      PagesIndex.toast.error(errMsg);
       dispatch(PagesIndex.hideLoader());
       setIsLoading(false);
     });
   };
-  console.log(seatLayout, ":seatLayout");
-  const getAreaPriceList = (seatLayout, customPGroupCode) => {
+  const getAreaPriceList = (seatLayout, customPGroupCode, reqId) => {
     const activePGroupCode =
       customPGroupCode ||
       pGroupCode ||
       showTimingsData?.find((s) => String(s.sessionId) === String(selectedSessionId))?.pGroupCode ||
       location.state?.pGroupCode;
-    console.log(seatLayout, ":seatLayout173", activePGroupCode);
-    if (!activePGroupCode) return;
+    if (!activePGroupCode) {
+      setSeatLayout([]);
+      setSeatLayoutError("Seat pricing is still loading or unavailable. Please tap Retry.");
+      setIsLoading(false);
+      return;
+    }
     PagesIndex.apiGetHandler(
       PagesIndex.Api.GET_PRICE_DETAILS_LIST,
       `${activePGroupCode}/${location.state?.cId}`
     ).then((res) => {
+      if (reqId && reqId !== seatRequestSeqRef.current) return;
       if (res?.status === 200) {
-        console.log(res.data, ":res.data");
         setAreaPriceDetailsList(res.data);
-        setSeatLayout(modifyData(seatLayout, res.data));
+        const modified = modifyData(seatLayout, res.data);
+        setSeatLayout(modified);
+        if (!modified || modified.length === 0) {
+          setSeatLayoutError("No seats could be displayed for this show. Please try another showtime.");
+        }
       } else {
-        PagesIndex.toast.error(res?.message || "Failed to load seat prices");
+        const errMsg = res?.message || "Failed to load seat prices";
+        setSeatLayoutError(errMsg);
+        setIsLoading(false);
+        PagesIndex.toast.error(errMsg);
       }
-    }).catch(() => {});
+    }).catch(() => {
+      if (reqId && reqId !== seatRequestSeqRef.current) return;
+      const errMsg = "Failed to load seat prices";
+      setSeatLayoutError(errMsg);
+      setIsLoading(false);
+      PagesIndex.toast.error(errMsg);
+    });
   };
   const modifyData = (seatLayout, areaPriceData) => {
     let modifiedData = [];
+    if (!Array.isArray(seatLayout) || seatLayout.length === 0) {
+      setIsLoading(false);
+      return [];
+    }
     seatLayout.map((seatData, index) => {
+      if (!seatData?.colData?.strAreaCode || !seatData?.rowData?.strRowPhyID) {
+        return false;
+      }
       let area = areaPriceData?.find((item) => {
         return item?.areaCatCode === seatData.colData.strAreaCode;
       });
@@ -311,7 +349,6 @@ function SeatManagement() {
         };
 
       if (index === 0) modifiedData[seatData.colData.strAreaCode].rowData = [];
-      console.log(seatData.rowData.strRowPhyID, 206, seatData.rowData);
       modifiedData[seatData.colData.strAreaCode].rowData[
         seatData.rowData.strRowPhyID
       ] = seatData.rowData;
@@ -320,6 +357,9 @@ function SeatManagement() {
     });
 
     seatLayout.map((seatData, index) => {
+      if (!seatData?.colData?.strAreaCode || !seatData?.rowData?.strRowPhyID) {
+        return false;
+      }
       if (
         !modifiedData[seatData.colData.strAreaCode].rowData[
           seatData.rowData.strRowPhyID
@@ -337,11 +377,9 @@ function SeatManagement() {
     let actualData = [];
     for (let key in modifiedData) {
       let actualRowData = [];
-      // check if the property/key is defined in the object itself, not in parent
       for (let key2 in modifiedData[key].rowData) {
         let actualSeatData = [];
         for (let key3 in modifiedData[key].rowData[key2].seatData) {
-          console.log(modifiedData[key].rowData[key2], 234);
           actualSeatData.unshift(
             modifiedData[key].rowData[key2].seatData[key3]
           );
@@ -853,7 +891,6 @@ function SeatManagement() {
 
   const renderSeat = (res, key1, key2) => (
     <Index.TableRow key={key2}>
-      {console.log(res.strRowPhyID, ":res.strRowPhyID")}
       <Index.TableCell align="center">{res.strRowPhyID}</Index.TableCell>
       {res.seatData.map((resItem, key3) =>
         renderSeatCell(resItem, key1, key2, key3, res.strRowPhyID)
@@ -902,7 +939,23 @@ function SeatManagement() {
     ) : (
       <Index.Box className="no-found-svg-box">
         <Index.EventSeatIcon />
-        No Seats Available
+        {seatLayoutError ? (
+          <>
+            <span>{seatLayoutError}</span>
+            <PagesIndex.Button
+              primary
+              onClick={() => {
+                setIsLoading(true);
+                getSeatLayout();
+              }}
+              style={{ marginTop: "12px" }}
+            >
+              Retry
+            </PagesIndex.Button>
+          </>
+        ) : (
+          "No Seats Available"
+        )}
       </Index.Box>
     );
   return (
@@ -1180,7 +1233,7 @@ function SeatManagement() {
                     component="span"
                     className="summary-title"
                   >
-                    {PagesIndex.moment(location?.state?.showDate).format(
+                    {PagesIndex.moment(location?.state?.showDate, "YYYY-MM-DD").format(
                       "DD/MM/YYYY"
                     ) +
                       " " +
