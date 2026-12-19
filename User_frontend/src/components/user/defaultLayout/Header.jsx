@@ -2,7 +2,6 @@ import React, { useEffect, useState } from "react";
 import Index from "../../Index";
 import PagesIndex from "../../PagesIndex";
 import LogoNew from "../../../assets/images/png/logoNew.png";
-import { autoDetectNearestRegion } from "../../../utils/locationHelper";
 
 function Header() {
   const dispatch = PagesIndex.useDispatch();
@@ -55,57 +54,6 @@ function Header() {
     setAnchorEl(null);
     window.scroll(0, 0);
   };
-  const [isLocating, setIsLocating] = useState(false);
-
-  const handleAutoDetectLocation = async (
-    availableRegions = regionList,
-    isAutoInitial = false
-  ) => {
-    setIsLocating(true);
-    const targetList =
-      availableRegions && availableRegions.length > 0
-        ? availableRegions
-        : regionList;
-
-    const result = await autoDetectNearestRegion(
-      targetList,
-      PagesIndex.apiGetHandler,
-      PagesIndex.Api,
-      { isAutoInitial }
-    );
-
-    setIsLocating(false);
-
-    if (result.success && result.region) {
-      sessionStorage.removeItem("connplex_manual_city_selected");
-      handleChangedropdown(result.region, false);
-      if (!isAutoInitial) {
-        const distStr = result.distanceKm ? ` (~${result.distanceKm} km away)` : "";
-        PagesIndex.toast.success(
-          `📍 Nearest location selected: ${result.region.region}${distStr}`
-        );
-      }
-      changeCityClose();
-    } else {
-      if (isAutoInitial) {
-        if (!region?._id && targetList.length > 0) {
-          handleChangedropdown(targetList[0], false);
-        }
-        changeCityClose();
-      } else {
-        if (result.code === "PERMISSION_DENIED") {
-          PagesIndex.toast.error(
-            "Location access denied. Please select your city manually below."
-          );
-        } else {
-          PagesIndex.toast.error(
-            result.message || "Failed to detect nearest location. Please choose manually."
-          );
-        }
-      }
-    }
-  };
-
   const getRegionList = () => {
     PagesIndex.apiGetHandler(PagesIndex.Api.GET_REGION).then((res) => {
       if (res?.status === 200) {
@@ -113,28 +61,25 @@ function Header() {
         setRegionList(fetchedRegions);
         setFilteredRegionList(fetchedRegions);
 
-        const isManuallySelected =
-          sessionStorage.getItem("connplex_manual_city_selected") === "true";
-
         if (regionId) {
           const regionData = fetchedRegions.find((data) => data?._id === regionId);
           if (regionData) {
             setSelectedRegion(regionData);
             dispatch(PagesIndex.changeRegion(regionData));
           } else {
-            handleAutoDetectLocation(fetchedRegions, true);
+            changeCityOpen();
           }
-        } else if (isManuallySelected && region?._id) {
+        } else if (region?._id) {
           const regionData = fetchedRegions.find((data) => data?._id === region._id);
           if (regionData) {
             setSelectedRegion(regionData);
             dispatch(PagesIndex.changeRegion(regionData));
           } else {
-            handleAutoDetectLocation(fetchedRegions, true);
+            changeCityOpen();
           }
         } else {
-          // On website open: automatically fetch nearest location directly without asking!
-          handleAutoDetectLocation(fetchedRegions, true);
+          // Manual location selection required (live auto-location disabled)
+          setSelectCity(true);
         }
       }
       dispatch(PagesIndex.hideLoader());
@@ -574,40 +519,6 @@ function Header() {
                     <Index.SearchIcon />
                   </Index.Box>
                 </Index.Box>
-              </Index.Box>
-              {/* Auto-detect Location Button */}
-              <Index.Box
-                className={`auto-detect-location-bar ${isLocating ? "locating" : ""}`}
-                onClick={() =>
-                  !isLocating && handleAutoDetectLocation(regionList, false)
-                }
-                role="button"
-                tabIndex={0}
-              >
-                <Index.Box className="auto-detect-icon-box">
-                  <Index.MyLocationIcon
-                    className={`auto-detect-icon ${isLocating ? "detect-spin" : ""}`}
-                  />
-                </Index.Box>
-                <Index.Box className="auto-detect-content">
-                  <Index.Typography className="auto-detect-text">
-                    {isLocating
-                      ? "Detecting Nearest Location..."
-                      : "Auto-detect My Location"}
-                  </Index.Typography>
-                  <Index.Typography className="auto-detect-desc">
-                    {isLocating
-                      ? "Finding the closest cinema to your current GPS position..."
-                      : "Use current GPS location to find nearest cinema"}
-                  </Index.Typography>
-                </Index.Box>
-                {isLocating && (
-                  <Index.Box className="auto-detect-spinner" />
-                )}
-              </Index.Box>
-
-              <Index.Box className="popular-city-divider">
-                <span>OR SELECT MANUALLY</span>
               </Index.Box>
               <Index.Box className="popular-city-wrapper-main cus-scrollbar">
                 <Index.Box className="popular-city-wrapper">
