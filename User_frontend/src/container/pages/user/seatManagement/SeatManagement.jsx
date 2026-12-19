@@ -217,7 +217,8 @@ function SeatManagement() {
             _id: item?._id,
             areas: item?.areas || [],
           };
-          if (PagesIndex.isFutureShow(item?.sessionRealShow)) {
+          const showMs = item?.sessionRealShow ? new Date(item.sessionRealShow).getTime() : NaN;
+          if (!Number.isNaN(showMs) && showMs > Date.now()) {
             shows.push(objData);
           }
           return false;
